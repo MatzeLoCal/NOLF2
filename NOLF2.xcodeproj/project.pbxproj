@@ -8610,7 +8610,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.object";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = Object;
 			};
 			name = RelWithDebInfo;
@@ -8675,6 +8678,8 @@
 					NDEBUG,
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
+				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
+				LM_SKIP_METADATA_EXTRACTION = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.5;
 				ONLY_ACTIVE_ARCH = NO;
@@ -8690,10 +8695,12 @@
 					"-Wno-address-of-temporary",
 					"-Wno-return-type",
 				);
+				OTHER_LDFLAGS = "-Wl,-fatal_warnings";
 				OTHER_LIBTOOLFLAGS = "-no_warning_for_no_symbols";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
 				SWIFT_VERSION = 5.0;
 				USE_HEADERMAP = NO;
 			};
@@ -8727,7 +8734,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.clientfx";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = ClientFx;
 			};
 			name = RelWithDebInfo;
@@ -8890,7 +8900,10 @@
 					"$(SRCROOT)/runtime/controlfilemgr",
 					"$(SRCROOT)/runtime/kernel/src/sys/win",
 				);
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = Server;
 			};
 			name = RelWithDebInfo;
@@ -8922,6 +8935,8 @@
 					NDEBUG,
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
+				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
+				LM_SKIP_METADATA_EXTRACTION = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.5;
 				ONLY_ACTIVE_ARCH = NO;
@@ -8937,10 +8952,12 @@
 					"-Wno-address-of-temporary",
 					"-Wno-return-type",
 				);
+				OTHER_LDFLAGS = "-Wl,-fatal_warnings";
 				OTHER_LIBTOOLFLAGS = "-no_warning_for_no_symbols";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
 				SWIFT_VERSION = 5.0;
 				USE_HEADERMAP = NO;
 			};
@@ -9009,7 +9026,10 @@
 					"$(SRCROOT)/runtime/controlfilemgr",
 					"$(SRCROOT)/runtime/kernel/src/sys/win",
 				);
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = Server;
 			};
 			name = Release;
@@ -9068,7 +9088,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.object";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = Object;
 			};
 			name = Release;
@@ -9119,6 +9142,7 @@
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.lithtech";
 				OTHER_LDFLAGS = (
+					"$(inherited)",
 					"-Wl,-search_paths_first",
 					"-Wl,-headerpad_max_install_names",
 				);
@@ -9178,7 +9202,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.clientfx";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = ClientFx;
 			};
 			name = Release;
@@ -9236,7 +9263,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.cshell";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = CShell;
 			};
 			name = Release;
@@ -9401,6 +9431,7 @@
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.lithtech";
 				OTHER_LDFLAGS = (
+					"$(inherited)",
 					"-Wl,-search_paths_first",
 					"-Wl,-headerpad_max_install_names",
 				);
@@ -9494,7 +9525,10 @@
 					"-Wno-invalid-token-paste",
 				);
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.schonder.nolf2mac.cshell";
-				OTHER_LDFLAGS = "-Wl,-headerpad_max_install_names";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-headerpad_max_install_names",
+				);
 				PRODUCT_NAME = CShell;
 			};
 			name = RelWithDebInfo;

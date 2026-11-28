@@ -54,6 +54,16 @@ retail `_FINAL` code path.
 * **`-fdeclspec`** and the `-Wno-…` list: 2003-era code that clang rejects or
   warns about by default (`__declspec`, string literals to `char*`, narrowing,
   `&` of temporaries, missing returns).
+* **Zero warnings: warnings are errors.** `GCC_TREAT_WARNINGS_AS_ERRORS` (C,
+  C++, Objective-C), `SWIFT_TREAT_WARNINGS_AS_ERRORS` (the launcher) and
+  `-Wl,-fatal_warnings` (the linker; the targets that set `OTHER_LDFLAGS` list
+  `$(inherited)` first so they receive it). `LM_SKIP_METADATA_EXTRACTION`
+  skips Xcode's App Intents extractor, which otherwise warns on every build
+  that the launcher does not use App Intents (its `--quiet-warnings`, i.e.
+  `LM_FILTER_WARNINGS`, does not silence that one; the setting is not in
+  Xcode's UI). libtool and Xcode's own tools have no warnings-as-errors switch,
+  so `release.sh` also refuses a build log that contains `warning:`. Fix a new
+  warning in the code; do not add it to the `-Wno-…` list.
 * **Defines** `_LINUX __LINUX LT_MACOS _FINAL NDEBUG` everywhere. The codebase
   uses `_LINUX` as its generic "not Windows" switch; `LT_MACOS` marks this
   port's own changes.

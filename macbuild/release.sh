@@ -89,7 +89,22 @@ if ! xcodebuild -project "$ROOT/NOLF2.xcodeproj" \
         build > "$BUILD_LOG" 2>&1
 then
     echo "** BUILD FAILED **"
-    grep -E 'error:' "$BUILD_LOG" | sort -u | head -10
+    # warning: too -- a linker warning fails the link (-fatal_warnings) but the
+    # only error line it leaves is "linker command failed with exit code 1".
+    grep -E 'error:|warning:' "$BUILD_LOG" | sort -u | head -10
+    echo "    full log: $BUILD_LOG"
+    exit 1
+fi
+
+# ★ ZERO WARNINGS. The project treats warnings as errors -- C/C++/Objective-C
+# (GCC_TREAT_WARNINGS_AS_ERRORS), Swift (SWIFT_TREAT_WARNINGS_AS_ERRORS) and the
+# linker (-Wl,-fatal_warnings) -- so those already failed the build above. This
+# catches the rest, which no build setting can turn into an error: libtool,
+# Xcode's own tools, anything else that prints a warning. A release is not made
+# from a build that warned.
+if grep -q 'warning:' "$BUILD_LOG"; then
+    echo "** BUILD HAS WARNINGS ** (zero-warnings policy)"
+    grep 'warning:' "$BUILD_LOG" | sort -u | head -20
     echo "    full log: $BUILD_LOG"
     exit 1
 fi
