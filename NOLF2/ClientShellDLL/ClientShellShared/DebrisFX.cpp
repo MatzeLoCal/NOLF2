@@ -492,10 +492,30 @@ LTBOOL CDebrisFX::UpdateEmitter(MovingObject* pObject, LTBOOL & bRemove,
 		pObject->m_vLastPos = pObject->m_vPos;
 		pObject->m_vPos = vNewPos;
 
-        if (g_pCommonLT->GetPointStatus(&vNewPos) == LT_OUTSIDE)
+        const bool bOutside = (g_pCommonLT->GetPointStatus(&vNewPos) == LT_OUTSIDE);
+        if (bOutside)
 		{
 			pObject->m_dwPhysicsFlags |= MO_RESTING;
 			pObject->m_vPos = pObject->m_vLastPos;
+		}
+
+		static int s_nTraceDebris = -1;
+		if (s_nTraceDebris < 0) s_nTraceDebris = getenv("LT_TRACE_DEBRIS") ? 1 : 0;
+		if (s_nTraceDebris)
+		{
+			LTVector vFrom = pObject->m_vLastPos, vCam;
+			HOBJECT hCam = g_pPlayerMgr ? g_pPlayerMgr->GetCamera() : LTNULL;
+			if (hCam) g_pLTClient->GetObjectPos(hCam, &vCam); else vCam.Init();
+			fprintf(stderr, "[debris] %p from(%.1f %.1f %.1f)%s to(%.1f %.1f %.1f) vel(%.0f %.0f %.0f) dt=%.4f%s%s%s | cam(%.0f %.0f %.0f)%s\n",
+			        (void*)pObject, vFrom.x, vFrom.y, vFrom.z,
+			        (g_pCommonLT->GetPointStatus(&vFrom) == LT_OUTSIDE) ? "=OUT" : "=in",
+			        vNewPos.x, vNewPos.y, vNewPos.z,
+			        pObject->m_vVelocity.x, pObject->m_vVelocity.y, pObject->m_vVelocity.z,
+			        g_pGameClientShell->GetFrameTime(),
+			        bRet ? " BOUNCED" : "", bOutside ? " OUTSIDE->rest" : "",
+			        (!bOutside && (pObject->m_dwPhysicsFlags & MO_RESTING)) ? " rest(slow on ground)" : "",
+			        vCam.x, vCam.y, vCam.z,
+			        (g_pCommonLT->GetPointStatus(&vCam) == LT_OUTSIDE) ? "=OUT" : "=in");
 		}
 	}
 

@@ -934,6 +934,32 @@ void CSpear::HandleImpact(HOBJECT hObj)
     LTRotation rRot;
     g_pLTServer->GetObjectRotation(m_hObject, &rRot);
 
+	// ★ READ THE VELOCITY HERE TOO (GitHub issue #25: "arrow keeps hanging in
+	// the air where it hits the body ... ricochets and flies away, but the
+	// image keeps hanging there").
+	//
+	// vVel used to be filled only in the IsMainWorld branch below, yet every
+	// path that breaks the spear -- the random break (StickPercent 0.5 for a
+	// bolt, so half of all shots), any spear an AI fired, a hit on a movable
+	// non-character, a body part that refuses spears -- does
+	// vVel.Normalize() and hands -vVel to CreatePropDebris as the debris
+	// direction. LTVector's default constructor leaves it uninitialised, so
+	// that was whatever the stack held. The shipped OBJECT.LTO reads the same
+	// untouched slot (GetVelocity is called only in its world branch,
+	// 0x1016624a), so Windows had this too; its garbage was evidently finite,
+	// and the two broken halves flew off in some direction. Here it is often
+	// zero, Normalize() divides by zero, and the debris gets a NaN velocity:
+	// on its first update GetPointStatus(NaN) says "outside the world", the
+	// piece is put to rest where it was spawned and hangs there in mid-air
+	// until it fades (LT_TRACE_DEBRIS shows "to(nan nan nan) ... OUTSIDE->rest").
+	// The spear's own flight velocity is what this code means; a spear that has
+	// already stopped falls back on the direction it points.
+	g_pPhysicsLT->GetVelocity(m_hObject, &vVel);
+	if (vVel.MagSqr() < 1.0f)
+	{
+		vVel = rRot.Forward();
+	}
+
 
 	// [RP] 7/29/02 Call the parent projectile's HandleImapct() first so it will process the damage.
 	//		This will enable us to see if the projectile has killed a character if it impacted on one.

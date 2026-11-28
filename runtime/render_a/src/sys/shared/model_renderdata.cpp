@@ -49,6 +49,8 @@
 
 #include <string>          // LT_TRACE_PV set signature
 #include <stdio.h>
+#include <string.h>      // strcasestr (LT_TRACE_MODELS)
+#include <time.h>        // clock_gettime (LT_TRACE_MODELS)
 #include <math.h>       // tanf (really-close projection)
 #include <vector>
 #include <algorithm>   // std::fill (the per-vertex colour cache stamp wrap)
@@ -2126,6 +2128,70 @@ void RModel_ProcessAttachments(void)
 			LTObject *pObject = (LTObject*)pCur->m_pData;
 			if (pObject && pObject->m_Attachments)
 				rm_ProcessAttachmentsRecurse(pObject, 0);
+		}
+	}
+
+	// LT_TRACE_MODELS=<substring> -- twice a second, every client model whose
+	// file name contains <substring> (case-insensitive): where it is, whether it
+	// is visible, and which object it hangs on if it is an attachment. Written
+	// for "a crossbow bolt stays in the air" (GitHub #25): it tells a bolt that
+	// lost its parent from one whose parent stopped moving, from the client's
+	// own object lists, with no picture to interpret.
+	static bool s_bTraceModelsRead = false;
+	static const char *s_pTraceModels = NULL;
+	if (!s_bTraceModelsRead)
+	{
+		s_bTraceModelsRead = true;
+		s_pTraceModels = getenv("LT_TRACE_MODELS");
+	}
+	if (s_pTraceModels && *s_pTraceModels)
+	{
+		static double s_fLast = 0.0;
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		const double fNow = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+		if (fNow - s_fLast >= 0.5)
+		{
+			s_fLast = fNow;
+			LTLink *pHead = &g_pClientMgr->m_ObjectMgr.m_ObjectLists[OT_MODEL].m_Head;
+			for (LTLink *pCur = pHead->m_pNext; pCur != pHead; pCur = pCur->m_pNext)
+			{
+				ModelInstance *pInst = (ModelInstance*)pCur->m_pData;
+				Model *pMD = pInst ? pInst->GetModelDB() : NULL;
+				const char *pName = (pMD && pMD->GetFilename()) ? pMD->GetFilename() : "";
+				if (!pInst || !strcasestr(pName, s_pTraceModels))
+					continue;
+
+				// Who, if anyone, has this object as an attachment child?
+				LTObject *pParent = NULL;
+				Attachment *pAtt = NULL;
+				for (uint32 nType = 0; nType < NUM_OBJECTTYPES && !pParent; ++nType)
+				{
+					LTLink *pH = &g_pClientMgr->m_ObjectMgr.m_ObjectLists[nType].m_Head;
+					for (LTLink *pC = pH->m_pNext; pC != pH && !pParent; pC = pC->m_pNext)
+					{
+						LTObject *pObj = (LTObject*)pC->m_pData;
+						for (Attachment *pA = pObj ? pObj->m_Attachments : NULL; pA; pA = pA->m_pNext)
+							if (pA->m_nChildID == pInst->m_ObjectID) { pParent = pObj; pAtt = pA; break; }
+					}
+				}
+				fprintf(stderr, "[mdl] t=%.1f id=%u %s @(%.0f %.0f %.0f) %s",
+				        fNow, (unsigned)pInst->m_ObjectID, pName,
+				        pInst->m_Pos.x, pInst->m_Pos.y, pInst->m_Pos.z,
+				        (pInst->m_Flags & FLAG_VISIBLE) ? "visible" : "hidden");
+				if (pParent)
+				{
+					ModelInstance *pPM = (pParent->m_ObjectType == OT_MODEL) ? (ModelInstance*)pParent : NULL;
+					Model *pPMD = pPM ? pPM->GetModelDB() : NULL;
+					fprintf(stderr, "  attached to id=%u %s socket/node=%d parent@(%.0f %.0f %.0f)%s\n",
+					        (unsigned)pParent->m_ObjectID,
+					        (pPMD && pPMD->GetFilename()) ? pPMD->GetFilename() : "<non-model>",
+					        (int)pAtt->m_iSocket, pParent->m_Pos.x, pParent->m_Pos.y, pParent->m_Pos.z,
+					        (pParent->m_Flags & FLAG_VISIBLE) ? "" : " (parent hidden)");
+				}
+				else
+					fprintf(stderr, "  not attached\n");
+			}
 		}
 	}
 }
