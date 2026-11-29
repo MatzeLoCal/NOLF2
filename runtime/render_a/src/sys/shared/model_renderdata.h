@@ -75,6 +75,10 @@ struct REmitState
 	// for the whole quad (what the probe did), while the lamp the halo sits on
 	// is behind the bias and still passes (what depth-off did). No readback, and
 	// it degrades per pixel rather than all-or-nothing.
+	// ⚠️ Since 2026-11-28 (issue #26) only LT_NOZ_FLATTEN=1 uses this: degrading
+	// per pixel cut a screen-filling flash into a hard-edged block wherever the
+	// floor or a pillar stood nearer than its centre. NoZ sprites now take a
+	// world ray from the centre and draw with depth OFF (rspr_DrawSpriteInstance).
 	bool    m_bFlattenDepth;
 	float   m_fFlatNDCz;     // centre depth in Metal NDC (0..1), bias applied
 

@@ -2362,10 +2362,74 @@ void RSprite_SetCamera(const LTVector &vRight, const LTVector &vUp,
 // Shared GL state for a run of sprites. Split out of RSprite_DrawSprites so the
 // object-list (interface) pass can draw sprites through the same code.
 // NoZ (lamp-halo) census: how many exist, and how many survived the occlusion
-// test. ⚠️ This is the ONLY visible difference between the GL depth-buffer
-// readback and Metal's flatten-to-centre-depth equivalent, so it is the number
-// to compare between backends.
+// test (the centre-to-camera world ray below, or the old flatten test under
+// LT_NOZ_FLATTEN=1). That test is the port's stand-in for D3D's visible set,
+// so these are the numbers to compare when it changes.
 static uint32 g_nSprNoZ = 0, g_nSprNoZDrawn = 0;
+
+// True only while the WORLD sprite list is drawn. The occlusion ray goes through
+// the level, so it means nothing for the interface pass (its sprites sit in front
+// of the interface camera, not in the world) or the player-view pass (camera
+// space).
+static bool g_bSprWorldRay = false;
+
+// LT_NOZ_FLATTEN=1 -- A/B partner for the NoZ change of 2026-11-28 (issue #26):
+// back to §88's flatten-to-centre-depth test. Announces itself once.
+static bool rspr_NoZFlatten()
+{
+	static int s_n = -1;
+	if (s_n < 0)
+	{
+		const char *p = getenv("LT_NOZ_FLATTEN");
+		s_n = (p && *p && *p != '0') ? 1 : 0;
+		if (s_n)
+			fprintf(stderr, "[gls] LT_NOZ_FLATTEN: NoZ sprites use the old "
+			                "flatten-to-centre-depth test (per-pixel)\n");
+	}
+	return s_n != 0;
+}
+
+// Can the camera see this point through the static world? The ray runs from the
+// sprite's centre TO the camera, like the ClientFX sprite's own CastVisibleRay
+// (spritefx.cpp). The BSP line test only counts a surface the segment ENTERS
+// from its front side (intersect_line.cpp), so a centre sunk into the wall the
+// effect sits on is not hidden by that wall. Main world only (no
+// INTERSECT_OBJECTS), as D3D's leaf visibility was.
+static bool rspr_CentreSeesCamera(const LTVector &vCentre)
+{
+	if (!g_pModelWorldClient || !g_pModelWorldClient->ClientTree())
+		return true;
+
+	IntersectQuery cQuery;
+	IntersectInfo  cInfo;
+	cQuery.m_From  = vCentre;
+	cQuery.m_To    = g_vSprCamPos;
+	cQuery.m_Flags = 0;
+	const bool bBlocked = i_IntersectSegment(&cQuery, &cInfo, g_pModelWorldClient->ClientTree());
+
+	// LT_TRACE_NOZRAY=1 -- every NoZ ray, plus a CONTROL ray from the same
+	// centre 20000 units straight down, which must land on the level's floor.
+	// A census where every sprite "survives" cannot tell "nothing was hidden"
+	// from "the ray never hits anything"; the control can.
+	static int s_nTrace = -1;
+	if (s_nTrace < 0) s_nTrace = getenv("LT_TRACE_NOZRAY") ? 1 : 0;
+	if (s_nTrace)
+	{
+		IntersectQuery cDown;
+		IntersectInfo  cDownInfo;
+		cDown.m_From  = vCentre;
+		cDown.m_To    = vCentre - LTVector(0.0f, 20000.0f, 0.0f);
+		cDown.m_Flags = 0;
+		const bool bDown = i_IntersectSegment(&cDown, &cDownInfo, g_pModelWorldClient->ClientTree());
+		fprintf(stderr, "[nozray] centre (%.0f %.0f %.0f) cam (%.0f %.0f %.0f): %s"
+		                " | control down: %s y=%.0f\n",
+		        vCentre.x, vCentre.y, vCentre.z,
+		        g_vSprCamPos.x, g_vSprCamPos.y, g_vSprCamPos.z,
+		        bBlocked ? "BLOCKED" : "clear",
+		        bDown ? "hit" : "MISS", bDown ? cDownInfo.m_Point.y : 0.0f);
+	}
+	return !bBlocked;
+}
 
 static void rspr_BeginSprites()
 {
@@ -2439,10 +2503,10 @@ static bool rspr_DrawSpriteInstance(SpriteInstance *pInstance, bool bLog, bool b
 		if (pInstance->m_Flags & FLAG_SPRITE_NOZ)
 			++g_nSprNoZ;
 
-		if (pInstance->m_Flags & FLAG_SPRITE_NOZ)
+		if ((pInstance->m_Flags & FLAG_SPRITE_NOZ) && rspr_NoZFlatten())
 		{
-			// See REmitState::m_bFlattenDepth: the depth unit performs the
-			// occlusion test the GL branch below does with a depth readback.
+			// LT_NOZ_FLATTEN=1 only. See REmitState::m_bFlattenDepth: the depth
+			// unit performs the occlusion test the GL branch did with a readback.
 			float fNDCz = 0.0f;
 			if (!MTLModel_ProjectDepth(pInstance->m_Pos.x, pInstance->m_Pos.y,
 			                           pInstance->m_Pos.z, &fNDCz))
@@ -2450,6 +2514,25 @@ static bool rspr_DrawSpriteInstance(SpriteInstance *pInstance, bool bLog, bool b
 			cSprite.m_bFlattenDepth = true;
 			cSprite.m_fFlatNDCz     = fNDCz - 0.002f;   // the GL probe's bias
 			cSprite.m_bZTest        = true;
+		}
+		else if (pInstance->m_Flags & FLAG_SPRITE_NOZ)
+		{
+			// ★ D3D DRAWS A NoZ SPRITE WITH THE DEPTH TEST OFF (d3d_DrawNoZSprites,
+			// drawsprite.cpp:608, D3DRS_ZENABLE FALSE). WHICH ones it draws was
+			// decided earlier by the BSP visible set: a halo in a leaf the camera
+			// cannot see was never queued (§26). The port has no visible set, so
+			// that question is a world ray from the centre to the camera
+			// (rspr_CentreSeesCamera): blocked -> not drawn, clear -> drawn over
+			// everything, as D3D drew it. All or nothing, like the GL probe.
+			// ⚠️ Until 2026-11-28 this was §88's flatten-to-centre-depth test, which
+			// is right for a lamp halo a few units wide but tests every PIXEL: a
+			// flash scaled to fill the screen was cut by every surface nearer than
+			// its centre (the floor in front of it, a pillar) into a hard-edged
+			// block. Issue #26: the c10s01 wall bomb, Exp_Basic's COOLSOFT1 sprite
+			// (DisableZ=Yes). LT_NOZ_FLATTEN=1 brings the old test back.
+			if (g_bSprWorldRay && !rspr_CentreSeesCamera(pInstance->m_Pos))
+				return false;
+			cSprite.m_bZTest = false;
 		}
 
 
@@ -2526,7 +2609,15 @@ static void rspr_DrawPass(bool bPlayerView)
 
 	rspr_BeginSprites();
 
+	// ★ NoZ sprites LAST, as D3D draws them: d3d_DrawNoZSprites runs after the
+	// whole sorted translucent list, "This must come last because of the
+	// Z-Buffer disable" (drawobjects.cpp:270). Drawn with depth OFF in list
+	// order, a NoZ glow could otherwise be painted over by a later sprite.
+	// LT_NOZ_FLATTEN=1 keeps the old single list-order loop.
+	const int nPhases = rspr_NoZFlatten() ? 1 : 2;
+	g_bSprWorldRay = !bPlayerView;
 	LTLink *pHead = &g_pClientMgr->m_ObjectMgr.m_ObjectLists[OT_SPRITE].m_Head;
+	for (int nPhase = 0; nPhase < nPhases; ++nPhase)
 	for (LTLink *pCur = pHead->m_pNext; pCur != pHead; pCur = pCur->m_pNext)
 	{
 		SpriteInstance *pInstance = (SpriteInstance*)pCur->m_pData;
@@ -2535,10 +2626,13 @@ static void rspr_DrawPass(bool bPlayerView)
 		// Each pass takes only its own set.
 		if (((pInstance->m_Flags & FLAG_REALLYCLOSE) != 0) != bPlayerView)
 			continue;
+		if (nPhases == 2 && ((pInstance->m_Flags & FLAG_SPRITE_NOZ) != 0) != (nPhase == 1))
+			continue;
 		++nTotal;
 		if (rspr_DrawSpriteInstance(pInstance, bLog, bPlayerView))
 			++nDrawn;
 	}
+	g_bSprWorldRay = false;
 
 	// ⚠️ REPORT ON CHANGE, not once. The one-shot version fired on the first
 	// frame -- before any world exists -- so it only ever described an empty
