@@ -2257,6 +2257,9 @@ void RModel_DrawModels(float fAspect)
 		if (pInstance->m_Flags & FLAG_REALLYCLOSE)
 			continue;
 		if (!pInstance->GetModelDB()) { ++nNoDB; continue; }
+		// Hidden behind the level's occluders (§143, tagnodes.cpp:83).
+		if (!RWorld_IsObjectVisible(pInstance))
+			continue;
 		++nDrawn;
 		rm_DrawModelInstance(pInstance, bLog);
 	}

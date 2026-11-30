@@ -27,6 +27,7 @@
 #include "sys/shared/render_state.h"    // kRBlend_* / kRAlpha_*
 #include "sys/shared/render_texture.h"  // RTex_GetName
 #include "render_volumeeffect.h"
+#include "world_renderdata.h"         // RWorld_IsObjectVisible (occluders, §143)
 #include <vector>
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +249,9 @@ void RVolumeEffect_Draw()
 			continue;
 
 		if (pEffect->m_EffectType != VolumeEffectInfo::kDynamicParticles)
+			continue;
+		// Hidden behind the level's occluders (§143, tagnodes.cpp:83).
+		if (!RWorld_IsObjectVisible(pEffect))
 			continue;
 
 		const uint32 n = rve_DrawDynamicParticles(pEffect);

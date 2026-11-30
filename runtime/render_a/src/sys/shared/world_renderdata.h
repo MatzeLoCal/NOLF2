@@ -110,9 +110,26 @@ struct RWLightGroup
 	std::vector<uint8> m_aVertexIntensities;
 };
 
+// An authored OCCLUDER polygon (D3D SRBOccluder): invisible, enabled by default,
+// toggled by ID through ILTClient::SetOccluderEnabled (§143).
+struct RWOccluder
+{
+	std::vector<LTVector> m_aVerts;   // world space
+	LTVector m_vNormal;
+	float    m_fDist;
+	uint32   m_nID;
+	bool     m_bEnabled;
+	RWOccluder() : m_vNormal(0, 0, 0), m_fDist(0.0f), m_nID(0), m_bEnabled(true) {}
+};
+
 struct RWBlock
 {
 	LTVector m_vCenter, m_vHalfDims;
+	std::vector<RWOccluder> m_aOccluders;
+	// The block's SKY PORTAL polygons (world space), as D3D keeps them in
+	// CD3D_RenderBlock::m_aSkyPortals: never drawn, only projected to find the
+	// screen rectangle the sky is drawn into (ExtendSkyBounds, §142).
+	std::vector< std::vector<LTVector> > m_aSkyPortals;
 	std::vector<RWSection> m_aSections;
 	std::vector<RWVertex>  m_aVertices;
 	std::vector<uint32>     m_aIndices;
@@ -210,11 +227,15 @@ struct RWDrawParams
 	// m_bAllowAlphaTest or LT_NO_ALPHATEST — §80: without the cutout this pass
 	// lights the WHOLE foliage quad, which is the glowing-white-rectangles bug.
 	const RWDynLightDesc *m_pDynLight;
+	// The MAIN WORLD in the main scene: skip blocks the frame's occluders hide
+	// (D3D d3d_renderworld.cpp:625; §143). Never set for world models or the sky.
+	bool         m_bOcclude;
 
 	RWDrawParams()
 		: m_pModelMatrix(0), m_nObjectAlpha(255), m_bAllowAlphaTest(true),
 		  m_bDepthTest(true), m_bDepthWrite(true), m_eBlend(kRWBlend_None),
-		  m_bDiscardZeroAlpha(false), m_bDepthEqual(false), m_pDynLight(0) {}
+		  m_bDiscardZeroAlpha(false), m_bDepthEqual(false), m_pDynLight(0),
+		  m_bOcclude(false) {}
 };
 
 // Parse the full render section (render blocks + world models) from pStream.
@@ -228,6 +249,27 @@ bool RWorld_IsLoaded();
 
 // Combined bounds of the main world's render blocks (false until loaded).
 bool RWorld_GetBounds(LTVector &vCenter, LTVector &vHalfDims);
+
+// ★ OCCLUSION CULLING (§143): D3D's frame occluders. Begin once per main scene with
+// the camera (after which the main-world blocks and the D3D-tested object types
+// are checked), End after the main scene's 3D passes (other passes are never
+// occluded). IsAABBVisible / IsObjectVisible return true whenever occlusion is
+// inactive. Set/GetOccluderEnabled = D3D's per-ID switch (false = no such ID).
+void RWorld_BeginOcclusion(const LTVector &vPos, const LTVector &vR, const LTVector &vU, const LTVector &vF,
+                           float fTanX, float fTanY, float fNear);
+void RWorld_EndOcclusion();
+bool RWorld_IsAABBVisible(const LTVector &vMin, const LTVector &vMax);
+class LTObject;
+bool RWorld_IsObjectVisible(LTObject *pObject);
+bool RWorld_SetOccluderEnabled(uint32 nID, bool bEnabled);
+bool RWorld_GetOccluderEnabled(uint32 nID, bool &bEnabled);
+
+// The viewport rectangle covered by the sky portals in view (D3D's
+// ExtendSkyBounds union; §142). False = no sky portal in view, so D3D draws no sky.
+bool RWorld_GetSkyPortalExtents(const LTVector &vPos, const LTVector &vR, const LTVector &vU,
+                                const LTVector &vF, float fTanX, float fTanY, float fNear,
+                                int nVpX, int nVpY, int nVpW, int nVpH,
+                                float &fMinX, float &fMinY, float &fMaxX, float &fMaxY, uint32 &nPortals);
 
 // Draw the main world's geometry (assumes the caller set up matrices).
 void RWorld_Draw();

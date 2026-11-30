@@ -324,6 +324,9 @@ static void rp_DrawPass(bool bPlayerView)
 		// Each pass takes only its own set.
 		if (((pS->m_Flags & FLAG_REALLYCLOSE) != 0) != bPlayerView)
 			continue;
+		// Hidden behind the level's occluders (§143, tagnodes.cpp:83).
+		if (!bPlayerView && !RWorld_IsObjectVisible(pS))
+			continue;
 		rp_DrawSystem(pS, bLog, bPlayerView);
 	}
 

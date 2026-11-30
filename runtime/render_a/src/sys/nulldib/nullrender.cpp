@@ -490,19 +490,20 @@ int nr_RenderScene(struct SceneDesc *pScene)
 		// (The GAME owns the clear in those states -- it reaches us as nr_Clear.)
 		if (!bObjList)
 		{
-			// ⚠️ WITH FOG ON, CLEAR TO THE FOG COLOUR. Anywhere the world does
-			// not reach should read as haze, not as the void behind it — the GL
-			// path below does exactly this, and c01s01's fog is WHITE, so a
-			// black clear is not a subtle difference. (The fog state for this
-			// frame was pushed by RWorld_ApplyFog just above.)
-			float fFogR, fFogG, fFogB;
-			if (RWorld_GetFogColor(fFogR, fFogG, fFogB))
-				MTLDev_Clear(true, true, fFogR, fFogG, fFogB, 1.0f);
-			else
-			{
-				nr_SetMetalClearColor(0.25f);
-				MTLDev_Clear(true, true, 0.0f, 0.0f, 0.0f, 1.0f);
-			}
+			// ★ CLEAR TO BLACK, AS WINDOWS DOES (§142, issue #29). D3D never clears
+			// colour in play by itself: InterfaceMgr::PreUpdate clears depth only,
+			// and the engine adds the colour clear when "ForceClear" is set (the
+			// play folder's autoexec.cfg: "Forceclear" "1") -- with colour 0, black. Windows
+			// screenshots of c09's plane shots (user, 2026-11-30) show exactly that:
+			// black below the horizon, where the level authors nothing (the sky box
+			// has only its upper half).
+			// ⚠️ This used to say "with fog on, clear to the fog colour" (a GL-era
+			// port choice, §31). Under Metal that branch NEVER RAN: it read the fog
+			// state the previous scene left, and every scene ends with
+			// RWorld_DisableFog() for the 2D after it. Making it work painted c09's
+			// void fog-grey -- not what Windows shows -- so it is gone, not fixed.
+			nr_SetMetalClearColor(0.25f);
+			MTLDev_Clear(true, true, 0.0f, 0.0f, 0.0f, 1.0f);
 		}
 		else
 			MTLDev_EnsureFrame();
@@ -583,6 +584,29 @@ int nr_RenderScene(struct SceneDesc *pScene)
 			aSkyView[13] = -vU.Dot(vSkyPos);
 			aSkyView[14] =  vF.Dot(vSkyPos);
 
+			// LT_TRACE_SKY=1 -- the scene camera and the sky camera it maps to,
+			// whenever the camera moves more than 50 units (issue #29: which camera
+			// is a cut-scene shot taken from, and where does the sky sit).
+			if (getenv("LT_TRACE_SKY"))
+			{
+				static LTVector s_vLast(1.0e9f, 0.0f, 0.0f);
+				if (!vP.NearlyEquals(s_vLast, 50.0f))
+				{
+					s_vLast = vP;
+					float fSMinX, fSMinY, fSMaxX, fSMaxY;
+					uint32 nPortals = 0;
+					const bool bSky = RWorld_GetSkyPortalExtents(vP, vR, vU, vF, tanf(fFovX * 0.5f),
+					                                             tanf(fFovY * 0.5f), fZNear, nVpX, nVpY, nVpW, nVpH,
+					                                             fSMinX, fSMinY, fSMaxX, fSMaxY, nPortals);
+					fprintf(stderr, "[sky] cam (%.0f %.0f %.0f) fwd (%.2f %.2f %.2f) fov %.2fx%.2f -> sky cam "
+					                "(%.1f %.1f %.1f) pct (%.2f %.2f %.2f)\n",
+					        vP.x, vP.y, vP.z, vF.x, vF.y, vF.z, fFovX, fFovY,
+					        vSkyPos.x, vSkyPos.y, vSkyPos.z, vPercent.x, vPercent.y, vPercent.z);
+					fprintf(stderr, "[sky]   viewport (%d %d %dx%d): %u sky portals in view, extents %s"
+					                "x %.0f..%.0f  y %.0f..%.0f\n", nVpX, nVpY, nVpW, nVpH, nPortals,
+					        bSky ? "" : "(NO SKY) ", fSMinX, fSMaxX, fSMinY, fSMaxY);
+				}
+			}
 			RWorld_ApplyFog(true);   // SkyFogNearZ/FarZ
 			MTLWorld_SetSceneTransform(aSkyView, aSkyProj);
 			RWorld_DrawSkyWorldModels();
@@ -609,6 +633,10 @@ int nr_RenderScene(struct SceneDesc *pScene)
 		// pass produces this artifact?" is the question these answer, and it is
 		// the one that keeps coming up (§48 found the world backface z-fighting
 		// exactly this way).
+		// ★ The level's OCCLUDERS for this camera (§143): from here to the end
+		// of the 3D passes the main world's blocks and the D3D-tested object types
+		// skip whatever the occluders hide, as on Windows.
+		RWorld_BeginOcclusion(vP, vR, vU, vF, tanf(fFovX * 0.5f), tanf(fFovY * 0.5f), fZNear);
 		if (!nr_SkyOnly())
 		{
 			RWorld_Draw();
@@ -640,6 +668,8 @@ int nr_RenderScene(struct SceneDesc *pScene)
 				RModel_DrawPlayerView(fRight / fTop);
 			}
 		}
+
+		RWorld_EndOcclusion();
 
 		// Everything after this point is 2D (console, HUD) and must not fog.
 		RWorld_DisableFog();
@@ -747,17 +777,21 @@ void nr_SetAllObjectGroupEnabled()
 // debugging round-trip). These are the rest of them, filled with the honest
 // minimum for the GL bring-up renderer so no path can crash on a null pointer.
 
-// Occluders: the GL renderer draws brute-force with no occlusion culling, so
-// enabling/disabling an occluder is a no-op -- but it must SUCCEED, because the
-// game treats a failure as a broken world. State is tracked so Get mirrors Set.
+// Occluders: they must SUCCEED (the engine wrapper reports a failure as an
+// error). State is tracked so Get mirrors Set even for IDs the world lacks.
 static std::set<uint32> s_DisabledOccluders;
 
+// ★ Since §143 the occluders are REAL (RWorld_BeginOcclusion), so the switch
+// reaches the world's own occluders by ID, as D3D's CD3D_RenderBlock::
+// SetOccluderEnabled does. Still LT_OK when the ID is unknown (D3D: LT_NOTFOUND;
+// the game ignores the result) -- the set keeps Get answering for such IDs.
 LTRESULT nr_SetOccluderEnabled(uint32 nID, bool bEnabled)
 {
 	if (bEnabled)
 		s_DisabledOccluders.erase(nID);
 	else
 		s_DisabledOccluders.insert(nID);
+	RWorld_SetOccluderEnabled(nID, bEnabled);
 	return LT_OK;
 }
 
@@ -765,7 +799,11 @@ LTRESULT nr_GetOccluderEnabled(uint32 nID, bool *pEnabled)
 {
 	if (!pEnabled)
 		return LT_INVALIDPARAMS;
-	*pEnabled = (s_DisabledOccluders.find(nID) == s_DisabledOccluders.end());
+	bool bWorld = true;
+	if (RWorld_GetOccluderEnabled(nID, bWorld))
+		*pEnabled = bWorld;
+	else
+		*pEnabled = (s_DisabledOccluders.find(nID) == s_DisabledOccluders.end());
 	return LT_OK;
 }
 

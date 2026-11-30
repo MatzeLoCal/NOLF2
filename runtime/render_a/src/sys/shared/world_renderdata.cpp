@@ -32,6 +32,7 @@
 #include <string.h>
 #include <math.h>       // fabsf (env-map scale)
 #include <vector>
+#include <algorithm>    // std::sort (occlusion: the occludee hull)
 #include <set>          // LT_TRACE_SECTIONFX distinct-value set
 #include <string>
 
@@ -942,19 +943,40 @@ static bool rw_LoadBlock(ILTStream *pStream, RWBlock &cBlock)
 	g_nTotalVerts += nVertexCount;
 	g_nTotalTris  += nTriCount;
 
-	// Sky portals
+	// Sky portals -- KEPT (§142): D3D projects them every frame to find the screen
+	// rectangle the sky is drawn into. Same record as rw_SkipGeometryPoly: u8 vertex
+	// count, the vertices, then the plane (normal + dist), which we do not need.
 	uint32 nSkyPortalCount;
 	*pStream >> nSkyPortalCount;
+	cBlock.m_aSkyPortals.reserve(nSkyPortalCount);
 	for (; nSkyPortalCount; --nSkyPortalCount)
-		rw_SkipGeometryPoly(pStream);
+	{
+		uint8 nVertCount;
+		*pStream >> nVertCount;
+		std::vector<LTVector> aVerts(nVertCount);
+		for (uint8 nV = 0; nV < nVertCount; ++nV)
+			*pStream >> aVerts[nV];
+		rw_SkipBytes(pStream, sizeof(LTVector) + sizeof(float));
+		cBlock.m_aSkyPortals.push_back(aVerts);
+	}
 
-	// Occluders (a geometry poly + uint32 id)
+	// Occluders (a geometry poly + uint32 id) -- KEPT (§143): D3D hides every render
+	// block and object behind an enabled occluder (CD3D_RenderWorld::IsAABBVisible).
 	uint32 nOccluderCount;
 	*pStream >> nOccluderCount;
+	cBlock.m_aOccluders.reserve(nOccluderCount);
 	for (; nOccluderCount; --nOccluderCount)
 	{
-		rw_SkipGeometryPoly(pStream);
-		rw_SkipBytes(pStream, sizeof(uint32));
+		RWOccluder cOcc;
+		uint8 nVertCount;
+		*pStream >> nVertCount;
+		cOcc.m_aVerts.resize(nVertCount);
+		for (uint8 nV = 0; nV < nVertCount; ++nV)
+			*pStream >> cOcc.m_aVerts[nV];
+		*pStream >> cOcc.m_vNormal;
+		*pStream >> cOcc.m_fDist;
+		*pStream >> cOcc.m_nID;
+		cBlock.m_aOccluders.push_back(cOcc);
 	}
 
 	// Light groups: RETAIN each group (name-hash id, authored color, RLE
@@ -1127,6 +1149,35 @@ bool RWorld_Load(ILTStream *pStream)
 	fprintf(stderr, "[glw] world render data loaded: %u blocks, %u verts, %u tris, %u worldmodels\n",
 	        (uint32)g_pMainWorld->m_aBlocks.size(), g_nTotalVerts, g_nTotalTris,
 	        (uint32)g_aWorldModels.size());
+
+	// The authored occluders and sky portals, counted always (one line), listed one
+	// per line with LT_TRACE_OCCLUDERS=1 (§143).
+	{
+		uint32 nOcc = 0, nSkyP = 0;
+		const bool bList = getenv("LT_TRACE_OCCLUDERS") != 0;
+		for (size_t b = 0; b < g_pMainWorld->m_aBlocks.size(); ++b)
+		{
+			const RWBlock &cB = g_pMainWorld->m_aBlocks[b];
+			nSkyP += (uint32)cB.m_aSkyPortals.size();
+			for (size_t o = 0; o < cB.m_aOccluders.size(); ++o, ++nOcc)
+			{
+				if (!bList)
+					continue;
+				const RWOccluder &cO = cB.m_aOccluders[o];
+				LTVector vMin(FLT_MAX, FLT_MAX, FLT_MAX), vMax(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+				for (size_t v = 0; v < cO.m_aVerts.size(); ++v)
+				{
+					VEC_MIN(vMin, vMin, cO.m_aVerts[v]);
+					VEC_MAX(vMax, vMax, cO.m_aVerts[v]);
+				}
+				fprintf(stderr, "[occ] block %u id 0x%08x %u verts box (%.0f %.0f %.0f)..(%.0f %.0f %.0f) "
+				                "normal (%.2f %.2f %.2f) dist %.0f\n", (uint32)b, cO.m_nID,
+				        (uint32)cO.m_aVerts.size(), vMin.x, vMin.y, vMin.z, vMax.x, vMax.y, vMax.z,
+				        cO.m_vNormal.x, cO.m_vNormal.y, cO.m_vNormal.z, cO.m_fDist);
+			}
+		}
+		fprintf(stderr, "[glw] main world: %u occluders, %u sky portals\n", nOcc, nSkyP);
+	}
 
 	// How many sections ended the load carrying a lightmap handle. Separates
 	// "the lightmaps were never created" from "the draw is not seeing them" --
@@ -1455,6 +1506,7 @@ void RWorld_DrawDynamicLights()
 			cP.m_eBlend      = kRWBlend_AddOne;
 			cP.m_bDepthEqual = true;
 			cP.m_bDepthWrite = false;
+			cP.m_bOcclude    = true;   // never light a block the occluders hid (§143)
 			MTLWorld_DrawWorld(g_pMainWorld, &cP);
 		}
 
@@ -1467,7 +1519,8 @@ void RWorld_DrawDynamicLights()
 			for (LTLink *pCur = pWMHead->m_pNext; pCur != pWMHead; pCur = pCur->m_pNext)
 			{
 				WorldModelInstance *pInstance = (WorldModelInstance*)pCur->m_pData;
-				if (!pInstance || !(pInstance->m_Flags & FLAG_VISIBLE) || rw_IsSkyObject(pInstance))
+				if (!pInstance || !(pInstance->m_Flags & FLAG_VISIBLE) || rw_IsSkyObject(pInstance) ||
+				    !RWorld_IsObjectVisible(pInstance))
 					continue;
 				const WorldBsp *pBsp = pInstance->GetOriginalBsp();
 				const RWorld *pWorld = pBsp ? rw_FindWorldModel(pBsp->m_WorldName) : 0;
@@ -1714,6 +1767,525 @@ bool RWorld_GetBounds(LTVector &vCenter, LTVector &vHalfDims)
 	return true;
 }
 
+// The screen rectangle covered by the SKY PORTALS in view -- D3D's
+// CD3D_RenderBlock::ExtendSkyBounds (d3d_renderblock.cpp:1553) run over the visible
+// render blocks: project each portal, skip it if it lies wholly outside the
+// viewport, clamp it to the viewport and grow the union. D3D draws the sky only
+// when that union is wider and taller than 0.9 px (d3d_renderworld.cpp:659).
+// Differences, on purpose: polygons are culled by the view frustum one by one
+// (D3D culls whole render blocks first, then takes every portal in them), and the
+// near plane is clipped properly (D3D's loop replaces only the vertex on the far
+// side of a crossing, its own comment calls the result inaccurate).
+bool RWorld_GetSkyPortalExtents(const LTVector &vPos, const LTVector &vR, const LTVector &vU,
+                                const LTVector &vF, float fTanX, float fTanY, float fNear,
+                                int nVpX, int nVpY, int nVpW, int nVpH,
+                                float &fMinX, float &fMinY, float &fMaxX, float &fMaxY, uint32 &nPortals)
+{
+	fMinX = fMinY = FLT_MAX;
+	fMaxX = fMaxY = -FLT_MAX;
+	nPortals = 0;
+	if (!RWorld_IsLoaded() || fTanX <= 0.0f || fTanY <= 0.0f || nVpW <= 0 || nVpH <= 0)
+		return false;
+
+	std::vector<LTVector> aCam, aClip;
+	for (size_t b = 0; b < g_pMainWorld->m_aBlocks.size(); ++b)
+	{
+		const RWBlock &cBlock = g_pMainWorld->m_aBlocks[b];
+		for (size_t p = 0; p < cBlock.m_aSkyPortals.size(); ++p)
+		{
+			const std::vector<LTVector> &aPoly = cBlock.m_aSkyPortals[p];
+			if (aPoly.size() < 3)
+				continue;
+			aCam.resize(aPoly.size());
+			int nBehind = 0, nLeft = 0, nRight = 0, nBelow = 0, nAbove = 0;
+			for (size_t v = 0; v < aPoly.size(); ++v)
+			{
+				const LTVector d = aPoly[v] - vPos;
+				aCam[v] = LTVector(d.Dot(vR), d.Dot(vU), d.Dot(vF));
+				const LTVector &c = aCam[v];
+				if (c.z < fNear)           ++nBehind;
+				if (c.x < -c.z * fTanX)    ++nLeft;
+				if (c.x >  c.z * fTanX)    ++nRight;
+				if (c.y < -c.z * fTanY)    ++nBelow;
+				if (c.y >  c.z * fTanY)    ++nAbove;
+			}
+			const int n = (int)aPoly.size();
+			if (nBehind == n || nLeft == n || nRight == n || nBelow == n || nAbove == n)
+				continue;
+
+			// Clip against the near plane (Sutherland-Hodgman, one plane).
+			aClip.clear();
+			for (int v = 0; v < n; ++v)
+			{
+				const LTVector &a = aCam[v], &c = aCam[(v + 1) % n];
+				const bool bA = a.z >= fNear, bC = c.z >= fNear;
+				if (bA) aClip.push_back(a);
+				if (bA != bC)
+				{
+					const float t = (fNear - a.z) / (c.z - a.z);
+					aClip.push_back(a + (c - a) * t);
+				}
+			}
+			if (aClip.size() < 3)
+				continue;
+
+			float fLMinX = FLT_MAX, fLMinY = FLT_MAX, fLMaxX = -FLT_MAX, fLMaxY = -FLT_MAX;
+			for (size_t v = 0; v < aClip.size(); ++v)
+			{
+				const LTVector &c = aClip[v];
+				const float sx = nVpX + (1.0f + c.x / (c.z * fTanX)) * 0.5f * nVpW;
+				const float sy = nVpY + (1.0f - c.y / (c.z * fTanY)) * 0.5f * nVpH;
+				fLMinX = LTMIN(fLMinX, sx); fLMaxX = LTMAX(fLMaxX, sx);
+				fLMinY = LTMIN(fLMinY, sy); fLMaxY = LTMAX(fLMaxY, sy);
+			}
+			if (fLMaxX < (float)nVpX || fLMaxY < (float)nVpY ||
+			    fLMinX > (float)(nVpX + nVpW) || fLMinY > (float)(nVpY + nVpH))
+				continue;
+			fLMinX = LTMAX((float)nVpX, fLMinX);
+			fLMinY = LTMAX((float)nVpY, fLMinY);
+			fLMaxX = LTMIN((float)(nVpX + nVpW), fLMaxX);
+			fLMaxY = LTMIN((float)(nVpY + nVpH), fLMaxY);
+			fMinX = LTMIN(fMinX, fLMinX); fMinY = LTMIN(fMinY, fLMinY);
+			fMaxX = LTMAX(fMaxX, fLMaxX); fMaxY = LTMAX(fMaxY, fLMaxY);
+			++nPortals;
+		}
+	}
+	return nPortals > 0 && (fMaxX - fMinX) > 0.9f && (fMaxY - fMinY) > 0.9f;
+}
+
+// ===========================================================================
+// ★★ OCCLUSION CULLING (§143, issue #29) -- D3D's CD3D_RenderWorld frame occluders.
+//
+// A level can author OCCLUDER polygons: invisible, enabled by default, switched
+// by ID (ILTClient::SetOccluderEnabled, e.g. CDynamicOccluderVolumeFX). Every
+// frame D3D projects the enabled occluders in view to the screen
+// (GetFrameOccluders + COccluder_2D::InitOutline) and then HIDES every render
+// block (d3d_renderworld.cpp:625) and every model / world model / particle
+// system / poly grid / volume effect (tagnodes.cpp:83) whose box lies wholly
+// behind an occluder's plane and whose screen outline the occluders cover
+// (CD3D_RenderWorld::IsAABBVisible). The port drew everything.
+//
+// That is not only a speed-up: designers USED it. c09's plane cut-scene is shot
+// in an empty "studio" next to the snow set; a 5000-unit occluder at x = -444
+// stands between them, so on Windows the plane shots never show the distant
+// snow square and its smoke, and the ridge shots never show the studio plane.
+//
+// Same rules as D3D: occluder plane flipped to face the camera, clipped to the
+// near plane; occludee = the convex hull of the 8 projected box corners; one
+// occluder only hides what is ENTIRELY behind its plane (GetAABBPlaneSideBack,
+// < 0.001); the hull is split by each occluder's screen edges and only the parts
+// outside survive to the next occluder; the walk stops once the remaining
+// occluder screen area is smaller than the remaining occludee area.
+// Conservative where D3D is ill-defined: a box with a corner behind the near
+// plane is VISIBLE (D3D projects such corners anyway). Frustum culling is not
+// done -- the GPU clips, the pixels are the same.
+// LT_NO_OCCLUDERS=1 = draw everything, as before (A/B; announces itself).
+// LT_TRACE_OCCLUDERS=1 also prints, on camera moves, the occluders in view and
+// what they hid.
+// ===========================================================================
+namespace
+{
+	struct ROPoly2D
+	{
+		std::vector<float> x, y;
+		size_t size() const { return x.size(); }
+		void clear() { x.clear(); y.clear(); }
+		void push(float fX, float fY) { x.push_back(fX); y.push_back(fY); }
+		float Area() const
+		{
+			float f = 0.0f;
+			for (size_t i = 0, n = x.size(); i < n; ++i)
+			{
+				const size_t j = (i + 1) % n;
+				f += x[i] * y[j] - x[j] * y[i];
+			}
+			return fabsf(f) * 0.5f;
+		}
+	};
+
+	// A 2D half-plane: INSIDE the occluder when nx*x + ny*y - d <= 0.
+	struct ROEdge { float nx, ny, d; };
+
+	struct ROFrameOccluder
+	{
+		LTVector vN;      // plane normal, oriented so the camera is in FRONT
+		float    fD;      // DistTo(p) = vN.p - fD
+		std::vector<ROEdge> aEdges;
+		float    fArea;   // screen area (NDC units)
+	};
+
+	bool     s_bOcclActive = false;
+	LTVector s_vOcPos, s_vOcR, s_vOcU, s_vOcF;
+	float    s_fOcTanX = 1.0f, s_fOcTanY = 1.0f, s_fOcNear = 1.0f;
+	std::vector<ROFrameOccluder> s_aFrameOcc;
+	float    s_fFrameOccArea = 0.0f;
+	uint32   s_nOcclHidden = 0, s_nOcclTested = 0;
+
+	bool ro_NoOccluders()
+	{
+		static int s_n = -1;
+		if (s_n < 0)
+		{
+			const char *p = getenv("LT_NO_OCCLUDERS");
+			s_n = (p && p[0] && p[0] != '0') ? 1 : 0;
+			if (s_n)
+				fprintf(stderr, "[occ] LT_NO_OCCLUDERS: occlusion culling OFF -- everything is drawn "
+				                "(old port behaviour, §143 A/B)\n");
+		}
+		return s_n != 0;
+	}
+
+	inline LTVector ro_ToCam(const LTVector &v)
+	{
+		const LTVector d = v - s_vOcPos;
+		return LTVector(d.Dot(s_vOcR), d.Dot(s_vOcU), d.Dot(s_vOcF));
+	}
+	inline void ro_Project(const LTVector &c, float &fX, float &fY)
+	{
+		fX = c.x / (c.z * s_fOcTanX);
+		fY = c.y / (c.z * s_fOcTanY);
+	}
+
+	// Split a convex polygon by an edge: the part inside (n.p - d <= 0) and outside.
+	void ro_Split(const ROPoly2D &cIn, const ROEdge &e, ROPoly2D &cInside, ROPoly2D &cOutside)
+	{
+		cInside.clear(); cOutside.clear();
+		const size_t n = cIn.size();
+		for (size_t i = 0; i < n; ++i)
+		{
+			const size_t j = (i + 1) % n;
+			const float fA = e.nx * cIn.x[i] + e.ny * cIn.y[i] - e.d;
+			const float fB = e.nx * cIn.x[j] + e.ny * cIn.y[j] - e.d;
+			if (fA <= 0.0f) cInside.push(cIn.x[i], cIn.y[i]);
+			if (fA >= 0.0f) cOutside.push(cIn.x[i], cIn.y[i]);
+			if ((fA < 0.0f && fB > 0.0f) || (fA > 0.0f && fB < 0.0f))
+			{
+				const float t = fA / (fA - fB);
+				const float fX = cIn.x[i] + (cIn.x[j] - cIn.x[i]) * t;
+				const float fY = cIn.y[i] + (cIn.y[j] - cIn.y[i]) * t;
+				cInside.push(fX, fY);
+				cOutside.push(fX, fY);
+			}
+		}
+	}
+
+	// Convex hull (monotone chain) of a handful of points.
+	void ro_Hull(std::vector< std::pair<float, float> > &aPts, ROPoly2D &cOut)
+	{
+		cOut.clear();
+		std::sort(aPts.begin(), aPts.end());
+		const size_t n = aPts.size();
+		if (n < 3)
+			return;
+		std::vector< std::pair<float, float> > aH(2 * n);
+		size_t k = 0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			while (k >= 2 && ((aH[k-1].first - aH[k-2].first) * (aPts[i].second - aH[k-2].second) -
+			                  (aH[k-1].second - aH[k-2].second) * (aPts[i].first - aH[k-2].first)) <= 0.0f)
+				--k;
+			aH[k++] = aPts[i];
+		}
+		for (size_t i = n - 1, t = k + 1; i > 0; --i)
+		{
+			while (k >= t && ((aH[k-1].first - aH[k-2].first) * (aPts[i-1].second - aH[k-2].second) -
+			                  (aH[k-1].second - aH[k-2].second) * (aPts[i-1].first - aH[k-2].first)) <= 0.0f)
+				--k;
+			aH[k++] = aPts[i - 1];
+		}
+		for (size_t i = 0; i + 1 < k; ++i)
+			cOut.push(aH[i].first, aH[i].second);
+	}
+}
+
+void RWorld_BeginOcclusion(const LTVector &vPos, const LTVector &vR, const LTVector &vU, const LTVector &vF,
+                           float fTanX, float fTanY, float fNear)
+{
+	s_bOcclActive = false;
+	s_aFrameOcc.clear();
+	s_fFrameOccArea = 0.0f;
+	s_nOcclHidden = s_nOcclTested = 0;
+	if (!RWorld_IsLoaded() || ro_NoOccluders() || fTanX <= 0.0f || fTanY <= 0.0f)
+		return;
+
+	s_vOcPos = vPos; s_vOcR = vR; s_vOcU = vU; s_vOcF = vF;
+	s_fOcTanX = fTanX; s_fOcTanY = fTanY; s_fOcNear = fNear;
+
+	std::vector<LTVector> aCam, aClip;
+	for (size_t b = 0; b < g_pMainWorld->m_aBlocks.size(); ++b)
+	{
+		const RWBlock &cBlock = g_pMainWorld->m_aBlocks[b];
+		for (size_t o = 0; o < cBlock.m_aOccluders.size(); ++o)
+		{
+			const RWOccluder &cOcc = cBlock.m_aOccluders[o];
+			const size_t n = cOcc.m_aVerts.size();
+			if (!cOcc.m_bEnabled || n < 3)
+				continue;
+
+			// In the frustum at all? (D3D: Classify == BackSide -> skip)
+			aCam.resize(n);
+			size_t nBehind = 0, nL = 0, nRt = 0, nDn = 0, nUp = 0;
+			for (size_t v = 0; v < n; ++v)
+			{
+				aCam[v] = ro_ToCam(cOcc.m_aVerts[v]);
+				const LTVector &c = aCam[v];
+				if (c.z < fNear)          ++nBehind;
+				if (c.x < -c.z * fTanX)   ++nL;
+				if (c.x >  c.z * fTanX)   ++nRt;
+				if (c.y < -c.z * fTanY)   ++nDn;
+				if (c.y >  c.z * fTanY)   ++nUp;
+			}
+			if (nBehind == n || nL == n || nRt == n || nDn == n || nUp == n)
+				continue;
+
+			// Clip to the near plane (D3D: ClipNear).
+			aClip.clear();
+			for (size_t v = 0; v < n; ++v)
+			{
+				const LTVector &a = aCam[v], &c = aCam[(v + 1) % n];
+				const bool bA = a.z >= fNear, bC = c.z >= fNear;
+				if (bA) aClip.push_back(a);
+				if (bA != bC)
+					aClip.push_back(a + (c - a) * ((fNear - a.z) / (c.z - a.z)));
+			}
+			if (aClip.size() < 3)
+				continue;
+
+			ROFrameOccluder cFO;
+			cFO.vN = cOcc.m_vNormal;
+			cFO.fD = cOcc.m_fDist;
+			if (cFO.vN.Dot(vPos) - cFO.fD < 0.0f)   // face the camera (InitOutline)
+			{
+				cFO.vN = -cFO.vN;
+				cFO.fD = -cFO.fD;
+			}
+
+			ROPoly2D cOutline;
+			for (size_t v = 0; v < aClip.size(); ++v)
+			{
+				float fX, fY;
+				ro_Project(aClip[v], fX, fY);
+				cOutline.push(fX, fY);
+			}
+			// Centroid, to orient every edge's inside.
+			float fCX = 0.0f, fCY = 0.0f;
+			for (size_t v = 0; v < cOutline.size(); ++v) { fCX += cOutline.x[v]; fCY += cOutline.y[v]; }
+			fCX /= (float)cOutline.size(); fCY /= (float)cOutline.size();
+			for (size_t v = 0; v < cOutline.size(); ++v)
+			{
+				const size_t w = (v + 1) % cOutline.size();
+				const float fEX = cOutline.x[w] - cOutline.x[v], fEY = cOutline.y[w] - cOutline.y[v];
+				const float fLen = sqrtf(fEX * fEX + fEY * fEY);
+				if (fLen < 1.0e-6f)
+					continue;
+				ROEdge e;
+				e.nx = fEY / fLen; e.ny = -fEX / fLen;
+				e.d  = e.nx * cOutline.x[v] + e.ny * cOutline.y[v];
+				if (e.nx * fCX + e.ny * fCY - e.d > 0.0f) { e.nx = -e.nx; e.ny = -e.ny; e.d = -e.d; }
+				cFO.aEdges.push_back(e);
+			}
+			if (cFO.aEdges.size() < 3)
+				continue;
+			cFO.fArea = cOutline.Area();
+			s_fFrameOccArea += cFO.fArea;
+			s_aFrameOcc.push_back(cFO);
+		}
+	}
+	s_bOcclActive = !s_aFrameOcc.empty();
+}
+
+void RWorld_EndOcclusion()
+{
+	if (s_bOcclActive && getenv("LT_TRACE_OCCLUDERS"))
+	{
+		static LTVector s_vLast(1.0e9f, 0.0f, 0.0f);
+		if (!s_vOcPos.NearlyEquals(s_vLast, 50.0f))
+		{
+			s_vLast = s_vOcPos;
+			fprintf(stderr, "[occ] cam (%.0f %.0f %.0f): %u occluders in view, %u of %u boxes hidden\n",
+			        s_vOcPos.x, s_vOcPos.y, s_vOcPos.z, (uint32)s_aFrameOcc.size(), s_nOcclHidden, s_nOcclTested);
+		}
+	}
+	s_bOcclActive = false;
+}
+
+bool RWorld_IsAABBVisible(const LTVector &vMin, const LTVector &vMax)
+{
+	if (!s_bOcclActive)
+		return true;
+
+	// A box holding the camera is always visible.
+	if (vMin.x <= s_vOcPos.x && vMin.y <= s_vOcPos.y && vMin.z <= s_vOcPos.z &&
+	    vMax.x >= s_vOcPos.x && vMax.y >= s_vOcPos.y && vMax.z >= s_vOcPos.z)
+		return true;
+
+	++s_nOcclTested;
+
+	LTVector aCorner[8];
+	std::vector< std::pair<float, float> > aPts;
+	aPts.reserve(8);
+	for (int i = 0; i < 8; ++i)
+	{
+		aCorner[i] = LTVector((i & 1) ? vMax.x : vMin.x, (i & 2) ? vMax.y : vMin.y, (i & 4) ? vMax.z : vMin.z);
+		const LTVector c = ro_ToCam(aCorner[i]);
+		if (c.z < s_fOcNear)
+			return true;     // conservative: see the header
+		float fX, fY;
+		ro_Project(c, fX, fY);
+		aPts.push_back(std::make_pair(fX, fY));
+	}
+
+	std::vector<ROPoly2D> aVisible(1), aNext;
+	ro_Hull(aPts, aVisible[0]);
+	if (aVisible[0].size() < 3)
+		return true;
+
+	float fOccludeeArea = aVisible[0].Area();
+	float fOccluderAreaRemaining = s_fFrameOccArea;
+	ROPoly2D cInside, cOutside, cRest;
+
+	for (size_t o = 0; o < s_aFrameOcc.size() && !aVisible.empty() &&
+	                   fOccluderAreaRemaining >= fOccludeeArea; ++o)
+	{
+		const ROFrameOccluder &cFO = s_aFrameOcc[o];
+		fOccluderAreaRemaining -= cFO.fArea;
+
+		// Only what lies ENTIRELY behind the occluder's plane can be hidden by it.
+		float fMaxDist = -FLT_MAX;
+		for (int i = 0; i < 8; ++i)
+			fMaxDist = LTMAX(fMaxDist, cFO.vN.Dot(aCorner[i]) - cFO.fD);
+		if (fMaxDist >= 0.001f)
+			continue;
+
+		aNext.clear();
+		float fHidden = 0.0f;
+		for (size_t p = 0; p < aVisible.size(); ++p)
+		{
+			cRest = aVisible[p];
+			for (size_t e = 0; e < cFO.aEdges.size() && cRest.size() >= 3; ++e)
+			{
+				ro_Split(cRest, cFO.aEdges[e], cInside, cOutside);
+				if (cOutside.size() >= 3 && cOutside.Area() > 1.0e-9f)
+					aNext.push_back(cOutside);
+				cRest = cInside;
+			}
+			if (cRest.size() >= 3)
+				fHidden += cRest.Area();
+		}
+		aVisible.swap(aNext);
+		fOccludeeArea -= fHidden;
+	}
+
+	if (aVisible.empty())
+	{
+		++s_nOcclHidden;
+		// LT_TRACE_OCCLUDERS=2 -- every hidden box, with the camera (once per box).
+		static int s_nTraceBoxes = -1;
+		if (s_nTraceBoxes < 0)
+		{
+			const char *p = getenv("LT_TRACE_OCCLUDERS");
+			s_nTraceBoxes = (p && p[0] == '2') ? 1 : 0;
+		}
+		if (s_nTraceBoxes)
+		{
+			static std::set<std::string> s_aSeen;
+			char szKey[128];
+			snprintf(szKey, sizeof(szKey), "%.0f %.0f %.0f %.0f %.0f %.0f", vMin.x, vMin.y, vMin.z, vMax.x, vMax.y, vMax.z);
+			if (s_aSeen.insert(szKey).second)
+				fprintf(stderr, "[occ] HIDDEN box (%.0f %.0f %.0f)..(%.0f %.0f %.0f) from cam (%.0f %.0f %.0f)\n",
+				        vMin.x, vMin.y, vMin.z, vMax.x, vMax.y, vMax.z, s_vOcPos.x, s_vOcPos.y, s_vOcPos.z);
+		}
+		return false;
+	}
+	return true;
+}
+
+bool RWorld_IsObjectVisible(LTObject *pObject)
+{
+	if (!s_bOcclActive || !pObject)
+		return true;
+	if ((pObject->m_Flags & FLAG_REALLYCLOSE) || pObject->m_nRenderGroup == 255)
+		return true;
+
+	// D3D's per-type dims (drawobjects.cpp: d3d_GetDims_*), only for the types it tests.
+	LTVector vDims;
+	switch (pObject->m_ObjectType)
+	{
+		case OT_MODEL:
+		{
+			ModelInstance *pModel = (ModelInstance*)pObject;
+			Model *pDB = pModel->GetModelDB();
+			if (!pDB)
+				return true;
+			vDims = pModel->m_Scale * pDB->m_VisRadius;
+			break;
+		}
+		case OT_WORLDMODEL:
+		case OT_VOLUMEEFFECT:
+			vDims = pObject->m_Dims;
+			break;
+		case OT_PARTICLESYSTEM:
+		{
+			LTParticleSystem *pSys = (LTParticleSystem*)pObject;
+			const float fDist = (pSys->m_Pos - pSys->m_SystemCenter).Mag();
+			vDims = pSys->m_Scale * (pSys->m_SystemRadius + fDist);
+			break;
+		}
+		case OT_POLYGRID:
+		{
+			if (pObject->m_Rotation.IsIdentity())
+				vDims = pObject->m_Dims;
+			else
+			{
+				const LTVector vUp = pObject->m_Rotation.Up(), vRight = pObject->m_Rotation.Right();
+				const LTVector vFwd = pObject->m_Rotation.Forward();
+				vDims.Init(0.0f, 0.0f, 0.0f);
+				for (int i = 0; i < 8; ++i)
+				{
+					LTVector vPt = vRight * (pObject->m_Dims.x * ((i & 1) ? 1.0f : -1.0f)) +
+					               vUp    * (pObject->m_Dims.y * ((i & 2) ? 1.0f : -1.0f)) +
+					               vFwd   * (pObject->m_Dims.z * ((i & 4) ? 1.0f : -1.0f));
+					vPt.x = fabsf(vPt.x); vPt.y = fabsf(vPt.y); vPt.z = fabsf(vPt.z);
+					VEC_MAX(vDims, vDims, vPt);
+				}
+			}
+			break;
+		}
+		default:
+			return true;   // sprites, lights, lines, canvases, containers: never occluded in D3D
+	}
+	return RWorld_IsAABBVisible(pObject->m_Pos - vDims, pObject->m_Pos + vDims);
+}
+
+bool RWorld_SetOccluderEnabled(uint32 nID, bool bEnabled)
+{
+	bool bFound = false;
+	if (!g_pMainWorld)
+		return false;
+	for (size_t b = 0; b < g_pMainWorld->m_aBlocks.size(); ++b)
+		for (size_t o = 0; o < g_pMainWorld->m_aBlocks[b].m_aOccluders.size(); ++o)
+			if (g_pMainWorld->m_aBlocks[b].m_aOccluders[o].m_nID == nID)
+			{
+				g_pMainWorld->m_aBlocks[b].m_aOccluders[o].m_bEnabled = bEnabled;
+				bFound = true;
+			}
+	return bFound;
+}
+
+bool RWorld_GetOccluderEnabled(uint32 nID, bool &bEnabled)
+{
+	if (!g_pMainWorld)
+		return false;
+	for (size_t b = 0; b < g_pMainWorld->m_aBlocks.size(); ++b)
+		for (size_t o = 0; o < g_pMainWorld->m_aBlocks[b].m_aOccluders.size(); ++o)
+			if (g_pMainWorld->m_aBlocks[b].m_aOccluders[o].m_nID == nID)
+			{
+				bEnabled = g_pMainWorld->m_aBlocks[b].m_aOccluders[o].m_bEnabled;
+				return true;
+			}
+	return false;
+}
+
 void RWorld_GetStats(uint32 &nBlocks, uint32 &nVerts, uint32 &nTris, uint32 &nWorldModels)
 {
 	nBlocks      = g_pMainWorld ? (uint32)g_pMainWorld->m_aBlocks.size() : 0;
@@ -1770,6 +2342,7 @@ void RWorld_Draw()
 		return;
 
 	RWDrawParams cParams;
+	cParams.m_bOcclude = true;   // the main world's blocks honour the occluders (§143)
 	rw_DrawWorld(*g_pMainWorld, cParams);
 }
 
@@ -1858,6 +2431,35 @@ void RWorld_DrawSkyWorldModels()
 		else if (bLog)
 			fprintf(stderr, "[glw] sky WM '%s': NO render data\n",
 			        pBsp ? pBsp->m_WorldName : "<null>");
+		// LT_TRACE_SKY=1 -- every triangle of every sky world model, once: texture,
+		// corner positions and UVs, vertex colour. The sky's GEOMETRY, measured
+		// (issue #29: what is below the horizon was a question about it).
+		if (bLog && pWorld && getenv("LT_TRACE_SKY"))
+		{
+			for (size_t b = 0; b < pWorld->m_aBlocks.size(); ++b)
+			{
+				const RWBlock &cB = pWorld->m_aBlocks[b];
+				for (size_t s = 0; s < cB.m_aSections.size(); ++s)
+				{
+					const RWSection &cS = cB.m_aSections[s];
+					for (uint32 t = 0; t < cS.m_nTriCount; ++t)
+					{
+						fprintf(stderr, "[sky] %s tri %u shader=%u:", cS.m_sTexName.c_str(), t,
+						        (unsigned)cS.m_nShaderCode);
+						for (uint32 k = 0; k < 3; ++k)
+						{
+							const size_t nI = cS.m_nStartIndex + t * 3 + k;
+							if (nI >= cB.m_aIndices.size() || cB.m_aIndices[nI] >= cB.m_aVertices.size())
+								continue;
+							const RWVertex &cV = cB.m_aVertices[cB.m_aIndices[nI]];
+							fprintf(stderr, " (%.0f %.0f %.0f uv %.3f %.3f c %08x)", cV.m_vPos.x, cV.m_vPos.y,
+							        cV.m_vPos.z, cV.m_fU0, cV.m_fV0, cV.m_nColor);
+						}
+						fprintf(stderr, "\n");
+					}
+				}
+			}
+		}
 		if (pWorld)
 			rw_DrawWorld(*pWorld, cSkyParams);
 	}
@@ -1930,6 +2532,10 @@ void RWorld_DrawWorldModels(bool bTranslucentPass)
 
 		if (rw_IsSkyObject(pInstance))
 			continue;   // drawn by the sky pass
+
+		// Hidden behind the level's occluders (§143, tagnodes.cpp:83).
+		if (!RWorld_IsObjectVisible(pInstance))
+			continue;
 
 		const WorldBsp *pBsp = pInstance->GetOriginalBsp();
 		if (!pBsp)

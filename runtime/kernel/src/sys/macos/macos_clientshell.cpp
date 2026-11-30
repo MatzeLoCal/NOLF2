@@ -23,6 +23,8 @@
 #include "bdefs.h"
 #include "iclientshell.h"
 #include "iltclient.h"
+#include "iltmessage.h"      // ILTMessage_Read (dynamic occluder volume SFX message)
+#include "iltcommon.h"       // ILTCommon::GetObjectFlags (USRFLG_VISIBLE on the volume)
 #include "ltobjectcreate.h"   // full ObjectCreateStruct (headers only forward-declare it)
 #include "icommandlineargs.h"
 #include "sys/shared/world_renderdata.h"   // world bounds for the bring-up orbit camera
@@ -30,6 +32,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <vector>
 
 // Defines the global g_pLTClient and its interface-DB holder (resolves to the
 // engine's CLTClient). We use it to drive render mode + presentation.
@@ -66,6 +69,7 @@ public:
     {
         m_bInWorld = false;
         m_hCamera = 0;   // engine owns/frees client objects with the world
+        m_aDynVolumes.clear();   // their objects went with the world
     }
 
     // Render one frame of the loaded world through an orbiting camera (the
@@ -156,6 +160,8 @@ public:
         LTRotation rRot(vForward, LTVector(0.0f, 1.0f, 0.0f));
         g_pLTClient->SetObjectPosAndRotation(m_hCamera, &vPos, &rRot);
 
+        UpdateDynamicOccluders(vPos);
+
         if (g_pLTClient->Start3D() != LT_OK)
             return false;
         g_pLTClient->RenderCamera(m_hCamera, 0.016f);
@@ -196,7 +202,76 @@ public:
             g_pLTClient->FlipScreen(0);
     }
 
+    // ★ DYNAMIC OCCLUDERS, AS THE GAME DRIVES THEM (§143). Since the renderer
+    // honours the level's occluders, this test shell must switch them like the
+    // real client does, or every DynamicOccluderVolume's occluders stay ON and
+    // cut holes in what the orbit camera sees. The game:
+    //   CDynamicOccluderVolumeFX::Init -- the volume's occluders OFF at creation
+    //     (message: u8 SFX_DYNAMIC_OCCLUDER_ID=53, u8 n, u32 id x n, u8 m, u8 group x m)
+    //   CPlayerMgr::UpdateDynamicOccluders -- every frame, a volume whose container
+    //     holds the camera position (and carries USRFLG_VISIBLE) is ENABLED: its
+    //     occluders on, its render groups off; every other volume the reverse.
+    // Constants are the game's (SFXMsgIds.h, ClientServerShared.h) -- this shell
+    // exists only to stand in for it.
+    virtual void SpecialEffectNotify(HLOCALOBJ hObj, ILTMessage_Read *pMsg)
+    {
+        if (!hObj || !pMsg || !g_pLTClient)
+            return;
+        if (pMsg->Readuint8() != 53)   // SFX_DYNAMIC_OCCLUDER_ID
+            return;
+        DynVolume cVol;
+        cVol.m_hObj = hObj;
+        const uint32 nIds = pMsg->Readuint8();
+        for (uint32 i = 0; i < nIds; ++i)
+            cVol.m_aIds.push_back(pMsg->Readuint32());
+        const uint32 nGroups = pMsg->Readuint8();
+        for (uint32 i = 0; i < nGroups; ++i)
+            cVol.m_aGroups.push_back(pMsg->Readuint8());
+        for (size_t i = 0; i < cVol.m_aIds.size(); ++i)
+            g_pLTClient->SetOccluderEnabled(cVol.m_aIds[i], false);
+        m_aDynVolumes.push_back(cVol);
+        fprintf(stderr, "[mac] dynamic occluder volume: %u occluders off, %u render groups\n",
+                (uint32)cVol.m_aIds.size(), (uint32)cVol.m_aGroups.size());
+    }
+
+    void UpdateDynamicOccluders(const LTVector &vCamPos)
+    {
+        if (m_aDynVolumes.empty() || !g_pLTClient)
+            return;
+        HOBJECT aContainers[64];
+        const uint32 nContainers = g_pLTClient->GetPointContainers(&vCamPos, aContainers, 64);
+        for (size_t v = 0; v < m_aDynVolumes.size(); ++v)
+        {
+            DynVolume &cVol = m_aDynVolumes[v];
+            bool bInside = false;
+            for (uint32 c = 0; c < nContainers && c < 64; ++c)
+            {
+                if (aContainers[c] != cVol.m_hObj)
+                    continue;
+                uint32 nUser = 1;   // USRFLG_VISIBLE
+                g_pLTClient->Common()->GetObjectFlags(aContainers[c], OFT_User, nUser);
+                bInside = (nUser & 1) != 0;
+            }
+            if (bInside == cVol.m_bEnabled)
+                continue;
+            cVol.m_bEnabled = bInside;
+            for (size_t i = 0; i < cVol.m_aGroups.size(); ++i)
+                g_pLTClient->SetObjectRenderGroupEnabled(cVol.m_aGroups[i], !bInside);
+            for (size_t i = 0; i < cVol.m_aIds.size(); ++i)
+                g_pLTClient->SetOccluderEnabled(cVol.m_aIds[i], bInside);
+        }
+    }
+
 private:
+    struct DynVolume
+    {
+        HLOCALOBJ m_hObj = 0;
+        std::vector<uint32> m_aIds;
+        std::vector<uint8>  m_aGroups;
+        bool m_bEnabled = false;
+    };
+    std::vector<DynVolume> m_aDynVolumes;
+
     bool     m_bInWorld    = false;
     HLOCALOBJ m_hCamera    = 0;
     float    m_fOrbitAngle = 0.0f;

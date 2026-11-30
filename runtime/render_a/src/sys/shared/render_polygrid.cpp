@@ -830,6 +830,9 @@ void RPolyGrid_Draw(bool bTranslucent)
 		if (g_pRenderStruct && g_pRenderStruct->IsObjectGroupEnabled &&
 		    !g_pRenderStruct->IsObjectGroupEnabled(pGrid->m_nRenderGroup)) { ++nGroupOff; continue; }
 		if (pGrid->IsTranslucent() != bTranslucent) { ++nOtherPass; continue; }
+		// Hidden behind the level's occluders (§143, tagnodes.cpp:83).
+		if (!RWorld_IsObjectVisible(pGrid))
+			continue;
 
 		if (rpg_DrawGrid(pGrid, bLog))
 			++nDrawn;

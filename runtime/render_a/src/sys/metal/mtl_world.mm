@@ -970,6 +970,11 @@ void MTLWorld_DrawWorld(const RWorld *pWorld, const RWDrawParams *pParams)
 				continue;
 		}
 
+		// Hidden by the level's occluders (§143) -- D3D never draws such a block.
+		if (cP.m_bOcclude &&
+		    !RWorld_IsAABBVisible(cBlock.m_vCenter - cBlock.m_vHalfDims, cBlock.m_vCenter + cBlock.m_vHalfDims))
+			continue;
+
 		MWBlockGPU *pGPU = mw_BlockGPU(cBlock);
 		if (!pGPU)
 			continue;
