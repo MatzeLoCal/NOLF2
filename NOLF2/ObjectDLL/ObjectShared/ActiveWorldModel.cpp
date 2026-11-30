@@ -27,6 +27,24 @@
 
 	extern CAIStimulusMgr* g_pAIStimulusMgr;
 
+	// LT_TRACE_AWM=<substring of an object NAME> -- one line per moving frame of every
+	// matching ActiveWorldModel (door, switch, lift): clock, percent, angle, frame time and
+	// whether that frame moved or was refused (by a player in the way, or by MoveObject).
+	// Diagnostic only; nothing is printed and nothing changes without the variable.
+	static bool AWM_Trace( HOBJECT hObj )
+	{
+		static const char *s_pFilter = (const char*)-1;
+		if( s_pFilter == (const char*)-1 )
+		{
+			const char *p = getenv( "LT_TRACE_AWM" );
+			s_pFilter = (p && *p) ? p : LTNULL;
+		}
+		if( !s_pFilter || !hObj ) return false;
+		char szName[64] = "";
+		g_pLTServer->GetObjectName( hObj, szName, sizeof(szName) );
+		return s_pFilter[0] == '*' || strstr( szName, s_pFilter ) != LTNULL;
+	}
+
 //
 // Globals...
 //
@@ -897,9 +915,26 @@ void ActiveWorldModel::UpdatePowerOn( const LTFLOAT &fCurTime )
 	bDoneInY = CalcAngle( m_fYaw,	m_vOffAngles.y, m_vOnAngles.y, m_vRotateDir.y, fPowerOnTime, fPercent );
 	bDoneInZ = CalcAngle( m_fRoll,	m_vOffAngles.z, m_vOnAngles.z, m_vRotateDir.z, fPowerOnTime, fPercent );
 
-	if( !CalculateNewPosRot( vNewPos, rNewRot, m_vOnPos, fPowerOnTime, fPercent, 
+	const bool bTrace = AWM_Trace( m_hObject );
+
+	if( !CalculateNewPosRot( vNewPos, rNewRot, m_vOnPos, fPowerOnTime, fPercent,
 		( !(m_dwPropFlags & AWM_PROP_FORCEMOVE) && !(m_dwPropFlags & AWM_PROP_FORCEMOVEON))))
 	{
+		if( bTrace )
+		{
+			HOBJECT hHit = LTNULL;
+			LTRotation rTest( m_fPitch, m_fYaw, m_fRoll );
+			TestObjectCollision( LTNULL, vNewPos, rTest, &hHit );
+			char szHit[64] = "?";
+			if( hHit ) g_pLTServer->GetObjectName( hHit, szHit, sizeof(szHit) );
+			LTVector vHit(0,0,0);
+			if( hHit ) g_pLTServer->GetObjectPos( hHit, &vHit );
+			fprintf( stderr, "[awm] %s %.3f dt %.4f tm %.4f pct %.4f yaw %.4f->%.4f REFUSED player '%s' at (%.1f %.1f %.1f)%s door (%.1f %.1f %.1f)\n",
+				GetObjectName( m_hObject ), fCurTime, g_pLTServer->GetFrameTime(), m_fCurTm, fPercent, vOldAngles.y, m_fYaw, szHit,
+				vHit.x, vHit.y, vHit.z, (hHit && hHit == m_hActivateObj) ? " = activate obj" : "",
+				vOldPos.x, vOldPos.y, vOldPos.z );
+		}
+
 		// Restore our angles...
 
 		m_fPitch = vOldAngles.x;
@@ -910,13 +945,18 @@ void ActiveWorldModel::UpdatePowerOn( const LTFLOAT &fCurTime )
 	}
 
 	g_pLTServer->MoveObject( m_hObject, &vNewPos );
-	
+
 	// Check to see if we actually moved anywhere...
 
 	LTVector	vPos;
 	g_pLTServer->GetObjectPos( m_hObject, &vPos );
 	if( !vPos.NearlyEquals( vNewPos, MATH_EPSILON ) )
 	{
+		if( bTrace )
+			fprintf( stderr, "[awm] %s %.3f dt %.4f tm %.4f pct %.4f yaw %.4f->%.4f MOVE MISMATCH asked (%.3f %.3f %.3f) got (%.3f %.3f %.3f)\n",
+				GetObjectName( m_hObject ), fCurTime, g_pLTServer->GetFrameTime(), m_fCurTm, fPercent, vOldAngles.y, m_fYaw,
+				vNewPos.x, vNewPos.y, vNewPos.z, vPos.x, vPos.y, vPos.z );
+
 		// Restore our angles...
 
 		m_fPitch = vOldAngles.x;
@@ -925,7 +965,11 @@ void ActiveWorldModel::UpdatePowerOn( const LTFLOAT &fCurTime )
 
 		return;
 	}
-	
+
+	if( bTrace )
+		fprintf( stderr, "[awm] %s %.3f dt %.4f tm %.4f pct %.4f yaw %.4f->%.4f moved (target %.4f) pos (%.1f %.1f %.1f)\n",
+			GetObjectName( m_hObject ), fCurTime, g_pLTServer->GetFrameTime(), m_fCurTm, fPercent, vOldAngles.y, m_fYaw, m_vOnAngles.y,
+			vNewPos.x, vNewPos.y, vNewPos.z );
 
 	g_pLTServer->RotateObject( m_hObject, &rNewRot );
 	

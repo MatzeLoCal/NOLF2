@@ -13,8 +13,64 @@
 #include "ltsysoptim.h"
 #include "moveplayer.h"
 #include "fullintersectline.h"
+#include "serverobj.h"   // SObjData::m_hName (LT_TRACE_WMBLOCK)
+#include "dhashtable.h"
 
 extern int32 g_CV_NewPlayerPhysics;	// Use the new player physics
+
+// LT_TRACE_WMBLOCK=<substring of an object NAME> -- every time a SERVER move of a matching
+// world model (door, lift) is stopped by another object, print who stopped it and where.
+// Diagnostic only; nothing is printed and nothing changes without the variable.
+static const char *MO_ServerName(LTObject *pObj)
+{
+	if (!pObj || !pObj->sd || !pObj->sd->m_hName) return "";
+	const char *p = (const char*)hs_GetElementKey(pObj->sd->m_hName, LTNULL);
+	return p ? p : "";
+}
+static bool MO_TraceBlock(MoveState *pState)
+{
+	static const char *s_pFilter = (const char*)-1;
+	if (s_pFilter == (const char*)-1)
+	{
+		const char *p = getenv("LT_TRACE_WMBLOCK");
+		s_pFilter = (p && *p) ? p : LTNULL;
+	}
+	if (!s_pFilter || !pState->m_bServer || !HasWorldModel(pState->m_pObj)) return false;
+	return s_pFilter[0] == '*' || strstr(MO_ServerName(pState->m_pObj), s_pFilter) != LTNULL;
+}
+
+// ★ A MOVER NEVER PUSHES, OR IS BLOCKED BY, A SOLID OBJECT ATTACHED TO IT (issue #27).
+//
+// An attachment is placed by its parent AFTER the parent's move (MoveAttachments at the end
+// of MoveObject), so it cannot physically block that move. The original engine never checks:
+// the collision loops below treat a solid attachment as any other solid object. c08s01's vault
+// door RotatingDoor08 carries its keypad GadgetTarget1 (solid, its box reaches into the door
+// slab), and every frame the door's translation hit it, pushed it one frame's step, hit it
+// again -- and on the third hit DetectAndProcessCollisions put the door back where it was.
+// How far the door got before that happened depended on the step, i.e. on the FRAME RATE:
+// measured 87-101 deg of 110 at 60 fps, 55 deg at ~120 fps, the reporter's ~25 deg at 141 fps.
+// A long frame (screenshot, quick save) made one big step and the door crept on -- also on
+// the Windows build under CrossOver, which is how the reporter first saw it.
+// LT_ATTACH_COLLIDE=1 restores the original behaviour (A/B).
+static bool MO_IsOwnAttachment(const LTObject *pMover, const LTObject *pTest)
+{
+	static int s_nOriginal = -1;
+	if (s_nOriginal < 0)
+	{
+		const char *p = getenv("LT_ATTACH_COLLIDE");
+		s_nOriginal = (p && *p && *p != '0') ? 1 : 0;
+		if (s_nOriginal)
+			fprintf(stderr, "[move] LT_ATTACH_COLLIDE: movers collide with their own attachments (original engine; doors with keypads stall at high frame rates)\n");
+	}
+	if (s_nOriginal) return false;
+
+	for (const Attachment *pAttach = pMover->m_Attachments; pAttach; pAttach = pAttach->m_pNext)
+	{
+		if (pAttach->m_nChildID == pTest->m_ObjectID)
+			return true;
+	}
+	return false;
+}
 
 void RetransformWorldModel(WorldModelInstance *pWorldModel)
 {
@@ -1052,6 +1108,12 @@ inline LTBOOL MaybeCollide(MoveState *pState, LTObject *pTestObj)
 	bPushAway = IsSolid(pTestObj->m_Flags, pState->m_bServer) &&
 				IsSolid( pState->m_pObj->m_Flags, pState->m_bServer);
 
+	// A solid object ATTACHED to the mover neither blocks it nor gets pushed by it: the mover
+	// places it itself after this move (MO_IsOwnAttachment, issue #27). Only the solid case --
+	// touch notifies / container links with non-solid attachments are left as they were.
+	if(bPushAway && MO_IsOwnAttachment(pState->m_pObj, pTestObj))
+		return LTFALSE;
+
 	// [kef 02/21/99] Player collision (i.e. cylinder) physics can avoid tunneling on their own..
 	if(bPushAway && ((pState->m_pObj->m_Flags2 & FLAG2_PLAYERCOLLIDE) != 0) )
 	{
@@ -1200,8 +1262,23 @@ static void DetectAndProcessCollisions
 		// Keep track of whether or not this is a re-iteration hit of the same object for stairstepping support
 		pState->m_nRestart = ((pTestObj == pHitObjects[0]) || (pTestObj == pHitObjects[1])) ? nRestarts : 0;
 
+		LTVector vTraceTestPos = pTestObj->GetPos();
 		if( MaybeCollide( pState, pTestObj ) )
 		{
+			if (MO_TraceBlock(pState))
+			{
+				const LTVector &vS = pState->m_vStartPos, &vD = pState->m_vDestPos, &vNow = pState->m_pObj->GetPos();
+				const LTVector &vT = pTestObj->GetPos();
+				fprintf(stderr, "[wmblock] '%s' move (%.3f %.3f %.3f)->(%.3f %.3f %.3f) now (%.3f %.3f %.3f) STOPPED BY %s '%s' pos (%.2f %.2f %.2f) was (%.2f %.2f %.2f) box (%.1f %.1f %.1f)-(%.1f %.1f %.1f) flags %08x prio %d vs %d moveable %d restart %d\n",
+					MO_ServerName(pState->m_pObj), vS.x, vS.y, vS.z, vD.x, vD.y, vD.z, vNow.x, vNow.y, vNow.z,
+					pState->m_pAbstract->GetObjectClassName(pTestObj), MO_ServerName(pTestObj),
+					vT.x, vT.y, vT.z, vTraceTestPos.x, vTraceTestPos.y, vTraceTestPos.z,
+					pTestObj->m_MinBox.x, pTestObj->m_MinBox.y, pTestObj->m_MinBox.z,
+					pTestObj->m_MaxBox.x, pTestObj->m_MaxBox.y, pTestObj->m_MaxBox.z,
+					(unsigned)pTestObj->m_Flags, (int)pState->m_BPriority, (int)pTestObj->m_BPriority,
+					(int)pTestObj->IsMoveable(), nRestarts);
+			}
+
 			// If we hit this guy last time or the time before, then stop the madness...
 			if( (nRestarts >= 2) && ((pTestObj == pHitObjects[0]) || (pTestObj == pHitObjects[1])) )
 			{
@@ -1305,6 +1382,12 @@ static void MaybeCollideWorldModel(MoveState *pState, LTObject *pTestObj)
 	if( IsSolid( pState->m_pObj->m_Flags, pState->m_bServer) &&
 		IsSolid( pTestObj->m_Flags, pState->m_bServer))
 	{
+		// Not a solid object attached to this world model: the rotation shoved the vault
+		// door's own keypad out of place (and could crush it) every frame. Its parent puts it
+		// back where it belongs (MO_IsOwnAttachment, issue #27).
+		if(MO_IsOwnAttachment(pState->m_pObj, pTestObj))
+			return;
+
 		// pInputObj is pushing pTestObj.
 		pos2 = pTestObj->GetPos();
 		MatVMul_H(&pos1, pState->m_pWMObjectTransform, &pos2);

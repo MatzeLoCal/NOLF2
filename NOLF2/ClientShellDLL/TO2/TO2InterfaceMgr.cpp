@@ -94,7 +94,14 @@ LTBOOL CTO2InterfaceMgr::OnCommandOn(int command)
 			if (!IsTeamGameType() && (command == COMMAND_ID_TEAM_MESSAGE))
 				break;
 
-			if (m_eGameState == GS_PLAYING && !g_pPlayerMgr->IsSpectatorMode() && !FadingScreen())
+			// ★ macOS PORT: the shipped test was `!IsSpectatorMode()` outright. In SINGLE PLAYER
+			// spectator mode only comes from the `mpclip` cheat, which the port enables
+			// (CheatMgr.cpp, LT_MACOS) -- and this message box is the only place to type it
+			// again, so `mpclip` became a one-way trip: you flew through walls and could never
+			// land. (Development builds left it through VK_TOGGLE_SPECTATOR_MODE, compiled out
+			// under _FINAL.) A multiplayer spectator is still refused, as shipped.
+			const bool bSpectatorNoChat = g_pPlayerMgr->IsSpectatorMode() && IsMultiplayerGame();
+			if (m_eGameState == GS_PLAYING && !bSpectatorNoChat && !FadingScreen())
 			{
 				if (m_AmmoChooser.IsOpen())
 				{
