@@ -1597,9 +1597,74 @@ static void rm_EmitMesh(const RModelMesh *pMesh, bool bLit, uint8 nAlpha)
 	                  (uint32)s_aMetalVerts.size(), &g_cEmitState);
 }
 
-// Draws one model instance (pieces + attachments). Shared by the world-space
-// pass and the really-close (player-view) pass -- the two differ only in the
-// matrices set up around them.
+// ★★ THE OBJECT'S COLOUR SCALES ITS LIGHTING (issue #28). D3D, ModelDraw::QueueModel
+// (setupmodel.cpp:631): once the instance's light list is built,
+// CDeviceLightList::AddAmbientAndScale (devicelightlist.cpp:76) sets
+//     ambient = min(255, (min(255, ambient) + LightAdd) * ObjectColor/255)
+// and multiplies every light's diffuse by ObjectColor/255 -- so the WHOLE lighting,
+// lit or FLAG_NOLIGHT (ambient 255), is tinted per channel. ObjectColor is the
+// instance's m_ColorR/G/B, i.e. what the server's SetObjectColor set (Prop::Setup,
+// from the level's "ObjectColor" property). The port read only m_ColorA, so every
+// authored tint was dropped: C07S04's six `safecombo` letters are authored
+// (102 102 255) -- the "blue envelope" the guards talk about -- and drew white; the
+// Additive "dead" bulbs ((40 40 40), (91 91 91)) were added at full brightness.
+// ⚠️ LightAdd is the MODEL HOOK's (DefaultModelHook: USRFLG_GLOW / USRFLG_MODELADD).
+// The port never calls the hook, so LightAdd is 0 here -- a separate gap.
+// White returns at once: no clamp, no multiply, so an untinted model's vertex colours
+// are bit-for-bit what they were. LT_NO_OBJECTCOLOR=1 = the old behaviour (A/B);
+// LT_TRACE_OBJECTCOLOR=1 lists each distinct tinted model once.
+static void rm_ApplyObjectColor(const ModelInstance *pInstance, const Model *pModel, bool bLit)
+{
+	static int s_nOff = -1, s_nTrace = 0;
+	if (s_nOff < 0)
+	{
+		const char *pOff = getenv("LT_NO_OBJECTCOLOR");
+		s_nOff = (pOff && pOff[0] && pOff[0] != '0') ? 1 : 0;
+		if (s_nOff)
+			fprintf(stderr, "[mcolor] LT_NO_OBJECTCOLOR: model object colours IGNORED "
+			                "(old port behaviour, issue #28 A/B)\n");
+		const char *pTrace = getenv("LT_TRACE_OBJECTCOLOR");
+		s_nTrace = (pTrace && pTrace[0] && pTrace[0] != '0') ? 1 : 0;
+	}
+
+	const uint8 nR = pInstance->m_ColorR, nG = pInstance->m_ColorG, nB = pInstance->m_ColorB;
+	if (nR == 255 && nG == 255 && nB == 255)
+		return;
+
+	if (s_nTrace)
+	{
+		static std::set<std::string> s_aSeen;
+		char szKey[320];
+		snprintf(szKey, sizeof(szKey), "%s|%u %u %u %u|%x",
+		         pModel->GetFilename() ? pModel->GetFilename() : "?",
+		         nR, nG, nB, pInstance->m_ColorA, pInstance->m_Flags2 & (FLAG2_ADDITIVE | FLAG2_MULTIPLY));
+		if (s_aSeen.insert(szKey).second)
+			fprintf(stderr, "[mcolor] %s color=(%u %u %u a=%u)%s%s lit=%d ambient=(%.0f %.0f %.0f) "
+			                "lights=%d @(%.0f %.0f %.0f)%s\n",
+			        pModel->GetFilename() ? pModel->GetFilename() : "?", nR, nG, nB, pInstance->m_ColorA,
+			        (pInstance->m_Flags2 & FLAG2_ADDITIVE) ? " ADDITIVE" : "",
+			        (pInstance->m_Flags2 & FLAG2_MULTIPLY) ? " MULTIPLY" : "", (int)bLit,
+			        g_fModelAmbient[0], g_fModelAmbient[1], g_fModelAmbient[2], g_nModelLights,
+			        pInstance->m_Pos.x, pInstance->m_Pos.y, pInstance->m_Pos.z,
+			        s_nOff ? "  [IGNORED: LT_NO_OBJECTCOLOR]" : "");
+	}
+	if (s_nOff)
+		return;
+
+	const float aScale[3] = { nR * (1.0f / 255.0f), nG * (1.0f / 255.0f), nB * (1.0f / 255.0f) };
+	for (int c = 0; c < 3; ++c)
+	{
+		const float fAmb = (g_fModelAmbient[c] > 255.0f ? 255.0f : g_fModelAmbient[c]) * aScale[c];
+		g_fModelAmbient[c] = fAmb > 255.0f ? 255.0f : fAmb;
+	}
+	for (int nL = 0; nL < g_nModelLights; ++nL)
+	{
+		g_aModelLights[nL].m_vColor.x *= aScale[0];
+		g_aModelLights[nL].m_vColor.y *= aScale[1];
+		g_aModelLights[nL].m_vColor.z *= aScale[2];
+	}
+}
+
 // Draws one model instance (pieces + attachments). Shared by the world-space
 // pass and the really-close (player-view) pass -- the two differ only in the
 // matrices set up around them.
@@ -1687,6 +1752,8 @@ static void rm_DrawModelInstance(ModelInstance *pInstance, bool bLog)
 	rm_SetupInstanceLight(pInstance, pInstance->GetPos(),
 	                       pModel ? pModel->m_VisRadius : 0.0f, bLit,
 	                       (pInstance->m_Flags & FLAG_REALLYCLOSE) != 0);
+	// ...then tinted by the object's own colour, as D3D's QueueModel does (issue #28).
+	rm_ApplyObjectColor(pInstance, pModel, bLit);
 
 	// ★★ DRAW ORDER IS AUTHORED: ModelPiece::m_nRenderPriority.
 	// D3D sorts its piece list on it (rendermodelpiecelist.cpp:273 — "render
