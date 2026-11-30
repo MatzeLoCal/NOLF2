@@ -460,6 +460,10 @@ static void nr_TestLightGroupTick(int nSceneCount)
 
 int nr_RenderScene(struct SceneDesc *pScene)
 {
+	// The game's model hook (pickup glow) for every model this scene draws -- both
+	// branches, the object-list (interface) pass included, as in D3D (§141).
+	RModel_SetSceneHook(pScene->m_ModelHookFn, pScene->m_ModelHookUser, pScene->m_GlobalModelLightAdd);
+
 #ifdef LT_MACOS
 	{
 		// Per-scene bookkeeping (the LT_TRACE_UI frame counter). The GL path

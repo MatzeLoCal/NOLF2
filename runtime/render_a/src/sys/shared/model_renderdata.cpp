@@ -1608,12 +1608,114 @@ static void rm_EmitMesh(const RModelMesh *pMesh, bool bLit, uint8 nAlpha)
 // authored tint was dropped: C07S04's six `safecombo` letters are authored
 // (102 102 255) -- the "blue envelope" the guards talk about -- and drew white; the
 // Additive "dead" bulbs ((40 40 40), (91 91 91)) were added at full brightness.
-// ⚠️ LightAdd is the MODEL HOOK's (DefaultModelHook: USRFLG_GLOW / USRFLG_MODELADD).
-// The port never calls the hook, so LightAdd is 0 here -- a separate gap.
-// White returns at once: no clamp, no multiply, so an untinted model's vertex colours
-// are bit-for-bit what they were. LT_NO_OBJECTCOLOR=1 = the old behaviour (A/B);
-// LT_TRACE_OBJECTCOLOR=1 lists each distinct tinted model once.
-static void rm_ApplyObjectColor(const ModelInstance *pInstance, const Model *pModel, bool bLit)
+// LightAdd and the colour both come from the MODEL HOOK below (§141): the colour
+// starts as m_ColorR/G/B and LightAdd as the console's "ModelAdd", and the game's
+// hook may change either -- DefaultModelHook sets LightAdd for USRFLG_GLOW (the
+// pickup pulse) and USRFLG_MODELADD.
+// White with no LightAdd returns at once: no clamp, no multiply, so a plain model's
+// vertex colours are bit-for-bit what they were. LT_NO_OBJECTCOLOR=1 = ignore the
+// colour (the #28 A/B); LT_TRACE_OBJECTCOLOR=1 lists each distinct tinted model once.
+
+// ── THE GAME'S MODEL HOOK (§141) ─────────────────────────────────────────────
+// D3D, ModelDraw::CallModelHook (setupmodel.cpp:92), once per model per frame,
+// BEFORE the light list is built:
+//     ObjectFlags = m_Flags, HookFlags = MHF_USETEXTURE, hObject = the instance,
+//     LightAdd = SceneDesc::m_GlobalModelLightAdd (console "ModelAdd"),
+//     ObjectColor = m_ColorR/G/B
+//     -> SceneDesc::m_ModelHookFn(&data, m_ModelHookUser)
+//     -> if Saturate: ObjectColor *= ModelSaturation
+// NOLF2 installs DefaultModelHook (GameClientShell.cpp:4545): USRFLG_GLOW -> LightAdd
+// = CPlayerMgr::GetModelGlow(), a grey that ramps -25..75 (clamped to 0..75) over
+// 1.5 s and back -- every PICKUP, key item, intelligence item, bombable gadget target,
+// thrown gadget lying on the floor, and the body you are standing over and aiming at.
+// USRFLG_MODELADD -> LightAdd = the top three bytes of the user flags.
+// The port never called it, so none of them pulsed.
+// ⚠️ Honoured from the hook's result: LightAdd, ObjectColor and FLAG_NOLIGHT (D3D's
+// SetupModelLight reads the HOOK's flags). NOT routed: MHF_USETEXTURE (QueueModelPieces'
+// bTexture), MHF_NOGLOW (the screen-glow style remap, which the port does not have),
+// and the hook's FLAG_REALLYCLOSE / FLAG_SHADOW -- DefaultModelHook changes none of
+// them (spy vision, the one hook that did, was cut: PlayerMgr.cpp's SVModelHook is
+// commented out).
+// LT_NO_MODELHOOK=1 = the previous build (no hook call, no "ModelAdd"); it announces
+// itself. LT_TRACE_MODELHOOK=1 = the hook as installed per scene (on change) and each
+// distinct model that receives a LightAdd, once.
+static ModelHookFn g_pfnModelHook = 0;
+static void       *g_pModelHookUser = 0;
+static LTVector    g_vGlobalModelLightAdd(0.0f, 0.0f, 0.0f);
+
+static bool rm_ModelHookOff()
+{
+	static int s_nOff = -1;
+	if (s_nOff < 0)
+	{
+		const char *pOff = getenv("LT_NO_MODELHOOK");
+		s_nOff = (pOff && pOff[0] && pOff[0] != '0') ? 1 : 0;
+		if (s_nOff)
+			fprintf(stderr, "[mhook] LT_NO_MODELHOOK: the game's model hook is NOT called and "
+			                "\"ModelAdd\" is ignored (old port behaviour, §141 A/B)\n");
+	}
+	return s_nOff != 0;
+}
+
+static bool rm_TraceModelHook()
+{
+	static int s_n = -1;
+	if (s_n < 0)
+	{
+		const char *p = getenv("LT_TRACE_MODELHOOK");
+		s_n = (p && p[0] && p[0] != '0') ? 1 : 0;
+	}
+	return s_n != 0;
+}
+
+void RModel_SetSceneHook(ModelHookFn pfnHook, void *pUser, const LTVector &vGlobalModelLightAdd)
+{
+	g_pfnModelHook         = pfnHook;
+	g_pModelHookUser       = pUser;
+	g_vGlobalModelLightAdd = vGlobalModelLightAdd;
+
+	// ON CHANGE, not once: the hook is installed after the first scenes, and the
+	// interface swaps its user pointer (InterfaceMgr.cpp:3536).
+	if (rm_TraceModelHook())
+	{
+		static ModelHookFn s_pfnLast = (ModelHookFn)1;
+		static void *s_pLastUser = (void*)1;
+		static LTVector s_vLastAdd(-1.0f, -1.0f, -1.0f);
+		if (pfnHook != s_pfnLast || pUser != s_pLastUser || !vGlobalModelLightAdd.NearlyEquals(s_vLastAdd, 0.001f))
+		{
+			s_pfnLast = pfnHook; s_pLastUser = pUser; s_vLastAdd = vGlobalModelLightAdd;
+			fprintf(stderr, "[mhook] scene hook=%p user=%p ModelAdd=(%.0f %.0f %.0f) Saturate=%d ModelSaturation=%.2f%s\n",
+			        (void*)pfnHook, pUser, vGlobalModelLightAdd.x, vGlobalModelLightAdd.y,
+			        vGlobalModelLightAdd.z, (int)g_CV_Saturate.m_Val, (float)g_CV_ModelSaturation.m_Val,
+			        rm_ModelHookOff() ? "  [IGNORED: LT_NO_MODELHOOK]" : "");
+		}
+	}
+}
+
+// Fills cHook exactly as D3D's CallModelHook does, and calls the game's hook.
+static void rm_CallModelHook(ModelInstance *pInstance, ModelHookData &cHook)
+{
+	cHook.m_ObjectFlags   = pInstance->m_Flags;
+	cHook.m_HookFlags     = MHF_USETEXTURE;
+	cHook.m_hObject       = (HLOCALOBJ)pInstance;
+	cHook.m_LightAdd      = LTVector(0.0f, 0.0f, 0.0f);
+	cHook.m_ObjectColor.x = pInstance->m_ColorR;
+	cHook.m_ObjectColor.y = pInstance->m_ColorG;
+	cHook.m_ObjectColor.z = pInstance->m_ColorB;
+
+	if (rm_ModelHookOff())
+		return;
+
+	cHook.m_LightAdd = g_vGlobalModelLightAdd;
+	if (g_pfnModelHook)
+		g_pfnModelHook(&cHook, g_pModelHookUser);
+
+	if (g_CV_Saturate.m_Val)
+		cHook.m_ObjectColor *= g_CV_ModelSaturation.m_Val;
+}
+
+static void rm_ApplyObjectColor(const ModelInstance *pInstance, const Model *pModel, bool bLit,
+                                const ModelHookData &cHook)
 {
 	static int s_nOff = -1, s_nTrace = 0;
 	if (s_nOff < 0)
@@ -1627,11 +1729,36 @@ static void rm_ApplyObjectColor(const ModelInstance *pInstance, const Model *pMo
 		s_nTrace = (pTrace && pTrace[0] && pTrace[0] != '0') ? 1 : 0;
 	}
 
-	const uint8 nR = pInstance->m_ColorR, nG = pInstance->m_ColorG, nB = pInstance->m_ColorB;
-	if (nR == 255 && nG == 255 && nB == 255)
+	const LTVector &vAdd = cHook.m_LightAdd;
+	LTVector vColor = cHook.m_ObjectColor;
+	if (s_nOff)
+		vColor = LTVector(255.0f, 255.0f, 255.0f);
+	const bool bWhite = (vColor.x == 255.0f && vColor.y == 255.0f && vColor.z == 255.0f);
+	const bool bNoAdd = (vAdd.x == 0.0f && vAdd.y == 0.0f && vAdd.z == 0.0f);
+	if (bWhite && bNoAdd)
 		return;
 
-	if (s_nTrace)
+	if (!bNoAdd && rm_TraceModelHook())
+	{
+		// Once per model file and source. The pulse itself is not traced: it
+		// changes every frame. A frame dump at two times shows it.
+		uint32 nUser = pInstance->m_UserFlags;
+		static std::set<std::string> s_aSeenAdd;
+		char szKey[320];
+		snprintf(szKey, sizeof(szKey), "%s|%x", pModel->GetFilename() ? pModel->GetFilename() : "?",
+		         nUser & ((1u << 6) | (1u << 7)));
+		if (s_aSeenAdd.insert(szKey).second)
+			fprintf(stderr, "[mhook] %s LightAdd=(%.0f %.0f %.0f) userflags=0x%08x%s%s lit=%d "
+			                "ambient=(%.0f %.0f %.0f) color=(%.0f %.0f %.0f) @(%.0f %.0f %.0f)\n",
+			        pModel->GetFilename() ? pModel->GetFilename() : "?", vAdd.x, vAdd.y, vAdd.z, nUser,
+			        (nUser & (1u << 7)) ? " GLOW" : "", (nUser & (1u << 6)) ? " MODELADD" : "", (int)bLit,
+			        g_fModelAmbient[0], g_fModelAmbient[1], g_fModelAmbient[2],
+			        vColor.x, vColor.y, vColor.z,
+			        pInstance->m_Pos.x, pInstance->m_Pos.y, pInstance->m_Pos.z);
+	}
+
+	const uint8 nR = pInstance->m_ColorR, nG = pInstance->m_ColorG, nB = pInstance->m_ColorB;
+	if (s_nTrace && !(nR == 255 && nG == 255 && nB == 255))
 	{
 		static std::set<std::string> s_aSeen;
 		char szKey[320];
@@ -1648,15 +1775,16 @@ static void rm_ApplyObjectColor(const ModelInstance *pInstance, const Model *pMo
 			        pInstance->m_Pos.x, pInstance->m_Pos.y, pInstance->m_Pos.z,
 			        s_nOff ? "  [IGNORED: LT_NO_OBJECTCOLOR]" : "");
 	}
-	if (s_nOff)
-		return;
-
-	const float aScale[3] = { nR * (1.0f / 255.0f), nG * (1.0f / 255.0f), nB * (1.0f / 255.0f) };
+	// D3D: ambient = min(255, (min(255, ambient) + LightAdd) * ObjectColor/255).
+	const float aScale[3] = { vColor.x * (1.0f / 255.0f), vColor.y * (1.0f / 255.0f), vColor.z * (1.0f / 255.0f) };
+	const float aAdd[3]   = { vAdd.x, vAdd.y, vAdd.z };
 	for (int c = 0; c < 3; ++c)
 	{
-		const float fAmb = (g_fModelAmbient[c] > 255.0f ? 255.0f : g_fModelAmbient[c]) * aScale[c];
+		const float fAmb = ((g_fModelAmbient[c] > 255.0f ? 255.0f : g_fModelAmbient[c]) + aAdd[c]) * aScale[c];
 		g_fModelAmbient[c] = fAmb > 255.0f ? 255.0f : fAmb;
 	}
+	if (bWhite)
+		return;
 	for (int nL = 0; nL < g_nModelLights; ++nL)
 	{
 		g_aModelLights[nL].m_vColor.x *= aScale[0];
@@ -1740,11 +1868,17 @@ static void rm_DrawModelInstance(ModelInstance *pInstance, bool bLog)
 	// The object's alpha rides the vertex colour (see rm_EmitMesh).
 	const uint8 nObjAlpha = pInstance->m_ColorA;
 
+	// The game's model hook, before any lighting -- D3D calls it in
+	// QueueAllModelInfo, ahead of SetupModelLight (§141).
+	ModelHookData cHook;
+	rm_CallModelHook(pInstance, cHook);
+
 	// Does this instance get the stand-in key light at all? See rm_EmitMesh --
 	// D3D lights a model only from the world, and not at all under FLAG_NOLIGHT.
 	// The interface pass draws no world, so nothing there is lit either.
+	// ⚠️ The HOOK's flags, as D3D's SetupModelLight reads them (setupmodel.cpp:314).
 	const bool bLit = !g_bRInterfacePass && RWorld_IsLoaded() &&
-	                  !(pInstance->m_Flags & FLAG_NOLIGHT);
+	                  !(cHook.m_ObjectFlags & FLAG_NOLIGHT);
 
 	// Resolve this instance's ambient from the world light grid once, here —
 	// not per vertex. D3D likewise evaluates it once per instance, at the root
@@ -1752,8 +1886,9 @@ static void rm_DrawModelInstance(ModelInstance *pInstance, bool bLog)
 	rm_SetupInstanceLight(pInstance, pInstance->GetPos(),
 	                       pModel ? pModel->m_VisRadius : 0.0f, bLit,
 	                       (pInstance->m_Flags & FLAG_REALLYCLOSE) != 0);
-	// ...then tinted by the object's own colour, as D3D's QueueModel does (issue #28).
-	rm_ApplyObjectColor(pInstance, pModel, bLit);
+	// ...then brightened by the hook's LightAdd and tinted by the object's colour,
+	// as D3D's QueueModel does (issue #28, §141).
+	rm_ApplyObjectColor(pInstance, pModel, bLit, cHook);
 
 	// ★★ DRAW ORDER IS AUTHORED: ModelPiece::m_nRenderPriority.
 	// D3D sorts its piece list on it (rendermodelpiecelist.cpp:273 — "render

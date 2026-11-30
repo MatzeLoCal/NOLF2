@@ -4548,6 +4548,13 @@ void DefaultModelHook (ModelHookData *pData, void *pUser)
 	CGameClientShell* pShell = (CGameClientShell*) pUser;
 	if (!pShell) return;
 
+	// ★ macOS PORT: the renderer now calls this hook (it never did before), and the hook
+	// is installed in OnEngineInitialized well before CPlayerMgr::Init sets g_pPlayerMgr,
+	// which CPlayerMgr::Term clears again while the hook stays installed. Any model drawn
+	// in either window would dereference NULL below. Windows never drew one there; the
+	// guard keeps it that way if the port ever does.
+	if (!g_pPlayerMgr) return;
+
     uint32 nUserFlags = 0;
     g_pCommonLT->GetObjectFlags(pData->m_hObject, OFT_User, nUserFlags);
 

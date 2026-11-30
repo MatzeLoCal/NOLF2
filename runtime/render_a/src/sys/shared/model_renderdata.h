@@ -138,6 +138,12 @@ void RObjectList_Draw(LTObject **ppObjects, int nCount);
 // Per-scene bookkeeping (the LT_TRACE_UI frame counter). Call once per scene.
 void RModel_BeginSceneFrame(void);
 
+// The game's model hook and the console's "ModelAdd" for this scene
+// (SceneDesc::m_ModelHookFn / m_ModelHookUser / m_GlobalModelLightAdd). Call once
+// per scene, before any model is drawn; every model instance then calls the hook
+// the way D3D's ModelDraw::CallModelHook does (§141).
+void RModel_SetSceneHook(ModelHookFn pfnHook, void *pUser, const LTVector &vGlobalModelLightAdd);
+
 // ★ Recompute every ATTACHED object's transform from its parent, for EVERY
 // object type — not just models. Call once per scene, BEFORE any draw pass.
 //
