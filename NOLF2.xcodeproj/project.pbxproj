@@ -9147,6 +9147,7 @@
 					"-Wl,-headerpad_max_install_names",
 				);
 				PRODUCT_NAME = Lithtech;
+				STRIP_STYLE = "non-global";
 			};
 			name = Release;
 		};
@@ -9436,6 +9437,7 @@
 					"-Wl,-headerpad_max_install_names",
 				);
 				PRODUCT_NAME = Lithtech;
+				STRIP_STYLE = "non-global";
 			};
 			name = RelWithDebInfo;
 		};

@@ -509,6 +509,15 @@ static inline short GetAsyncKeyState(int nVK) {
     if (!s_nResolved) {
         s_pfnIsVKDown = (LTMacIsVKDownFn)dlsym(RTLD_DEFAULT, "LTMacInput_IsVKDown");
         s_nResolved = 1;   /* the engine is the main executable: always loaded */
+        /* ⚠️ SAY SO WHEN IT IS MISSING (GitHub #30). Every Xcode ARCHIVE from 0.6
+         * to 0.7 stripped the engine's exports (15 left), this lookup came back
+         * NULL, every "is it held?" read "no" -- and the intel sheet closed on
+         * the next key repeat, the 0.4.4 bug back in every release while every
+         * local build was fine. The engine target now strips non-global symbols
+         * only (STRIP_STYLE); if it ever fails again, the log has to show it. */
+        if (!s_pfnIsVKDown)
+            fprintf(stderr, "[in] GetAsyncKeyState: engine symbol LTMacInput_IsVKDown NOT FOUND "
+                            "(stripped exports?) -- every key reads as not held\n");
     }
     if (!s_pfnIsVKDown || nVK < 0)
         return 0;

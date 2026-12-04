@@ -942,7 +942,11 @@ bool LTMacWin_IsMouseCaptured(void) { return g_bCaptureActive; }
 // needs a permission), and the events arrive whether or not the app has focus.
 // --------------------------------------------------------------------------
 static void ltmac_TickTestMouse(void) {
-    struct Step { double t; double x, y; bool click; bool done; };
+    // A step may also be ":down"/":up" (left button) or ":rdown"/":rup" (right):
+    // a PRESS held across later steps and its release -- e.g. Use bound to a
+    // mouse button, held while an intel sheet opens (issue #30).
+    enum { kMove, kClick, kDown, kUp, kRDown, kRUp };
+    struct Step { double t; double x, y; int nKind; bool done; };
     static Step   s_aSteps[16];
     static int    s_nSteps = -1;
     static double s_fStart = 0.0;
@@ -958,8 +962,12 @@ static void ltmac_TickTestMouse(void) {
             Step s; int nUsed = 0;
             if (sscanf(p, " %lf:%lf,%lf%n", &s.t, &s.x, &s.y, &nUsed) != 3) break;
             p += nUsed;
-            s.click = (strncmp(p, ":click", 6) == 0);
-            if (s.click) p += 6;
+            s.nKind = kMove;
+            if      (strncmp(p, ":click", 6) == 0) { s.nKind = kClick; p += 6; }
+            else if (strncmp(p, ":rdown", 6) == 0) { s.nKind = kRDown; p += 6; }
+            else if (strncmp(p, ":down", 5) == 0)  { s.nKind = kDown;  p += 5; }
+            else if (strncmp(p, ":rup", 4) == 0)   { s.nKind = kRUp;   p += 4; }
+            else if (strncmp(p, ":up", 3) == 0)    { s.nKind = kUp;    p += 3; }
             s.done = false;
             s_aSteps[s_nSteps++] = s;
         }
@@ -979,12 +987,22 @@ static void ltmac_TickTestMouse(void) {
         // top-left, y down  ->  Cocoa screen (y up)  ->  window base coordinates
         NSPoint ptScreen = NSMakePoint(NSMinX(scr) + s.x, NSMaxY(scr) - s.y);
         NSPoint ptWindow = [g_pWindow convertPointFromScreen:ptScreen];
-        fprintf(stderr, "[in] LT_TEST_MOUSE: %s at screen (%.0f,%.0f) = window (%.0f,%.0f)\n",
-                s.click ? "click" : "move", s.x, s.y, ptWindow.x, ptWindow.y);
+        static const char* s_aKindName[] = { "move", "click", "left DOWN", "left UP", "right DOWN", "right UP" };
+        fprintf(stderr, "[in] LT_TEST_MOUSE: %s at screen (%.0f,%.0f) = window (%.0f,%.0f) (t=%.2fs)\n",
+                s_aKindName[s.nKind], s.x, s.y, ptWindow.x, ptWindow.y, fNow - s_fStart);
 
-        const NSEventType aTypes[3] = { NSEventTypeMouseMoved, NSEventTypeLeftMouseDown,
-                                        NSEventTypeLeftMouseUp };
-        for (int e = 0; e < (s.click ? 3 : 1); ++e) {
+        NSEventType aTypes[3] = { NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp };
+        int nEvents = (s.nKind == kClick) ? 3 : 1;
+        switch (s.nKind) {
+            case kDown:  aTypes[0] = NSEventTypeLeftMouseDown;  break;
+            case kUp:    aTypes[0] = NSEventTypeLeftMouseUp;    break;
+            case kRDown: aTypes[0] = NSEventTypeRightMouseDown; break;
+            case kRUp:   aTypes[0] = NSEventTypeRightMouseUp;   break;
+            default: break;
+        }
+        for (int e = 0; e < nEvents; ++e) {
+            const bool bPress = (aTypes[e] == NSEventTypeLeftMouseDown || aTypes[e] == NSEventTypeRightMouseDown);
+            const bool bButton = (aTypes[e] != NSEventTypeMouseMoved);
             NSEvent* ev = [NSEvent mouseEventWithType:aTypes[e]
                                              location:ptWindow
                                         modifierFlags:0
@@ -992,8 +1010,8 @@ static void ltmac_TickTestMouse(void) {
                                          windowNumber:[g_pWindow windowNumber]
                                               context:nil
                                           eventNumber:0
-                                           clickCount:(e == 0 ? 0 : 1)
-                                             pressure:(e == 1 ? 1.0f : 0.0f)];
+                                           clickCount:(bButton ? 1 : 0)
+                                             pressure:(bPress ? 1.0f : 0.0f)];
             if (ev) [NSApp postEvent:ev atStart:NO];
         }
     }

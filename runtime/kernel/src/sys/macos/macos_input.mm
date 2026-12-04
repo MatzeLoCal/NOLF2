@@ -458,8 +458,55 @@ void LTMacInput_TickHold(void)
 	gettimeofday(&tv, NULL);
 	double fNow = (double)tv.tv_sec + tv.tv_usec * 1e-6;
 	if (s_fT0 == 0.0) { s_fT0 = fNow; return; }
-	if ((fNow - s_fT0) >= s_fStart && s_nDIK < DIK_STATE_SIZE)
+
+	// LT_TEST_HOLD_END=<s> -- a REAL key press instead of a bare held state: a
+	// key-down event at the start, macOS-style auto-repeat key-downs (first after
+	// 0.375 s, then every 0.09 s -- the system defaults), and at <s> the release:
+	// state up plus a key-up event. That is what a player's press looks like to
+	// the game (issue #30: the intel sheet closing when Use is released).
+	static double s_fEnd = -2.0, s_fNextRepeat = 0.0;
+	static unsigned int s_nVK = 0;
+	static int s_nPhase = 0;   // 0 before, 1 held, 2 released
+	if (s_fEnd < -1.0)
+	{
+		const char *pEnd = getenv("LT_TEST_HOLD_END");
+		s_fEnd = pEnd ? atof(pEnd) : -1.0;
+		input_BuildTables();
+		for (size_t i = 0; i < sizeof(kKeyMap) / sizeof(kKeyMap[0]); ++i)
+			if (kKeyMap[i].m_nDIK == (unsigned)s_nDIK) { s_nVK = kKeyMap[i].m_nVK; break; }
+		if (s_fEnd >= 0.0)
+			fprintf(stderr, "[in] DIK %d (VK 0x%02X) is a full press: down at %.1fs, repeats, up at %.1fs\n",
+			        s_nDIK, s_nVK, s_fStart, s_fEnd);
+	}
+	const double fT = fNow - s_fT0;
+	if (fT < s_fStart || s_nDIK >= DIK_STATE_SIZE)
+		return;
+	if (s_fEnd < 0.0)
+	{
+		g_aDIKDown[s_nDIK] = true;   // the old bare held state
+		return;
+	}
+	if (s_nPhase == 0)
+	{
 		g_aDIKDown[s_nDIK] = true;
+		input_PushKeyDown(s_nVK, 0);
+		s_fNextRepeat = fT + 0.375;
+		s_nPhase = 1;
+		fprintf(stderr, "[in] hold: key DOWN VK 0x%02X (t=%.2fs)\n", s_nVK, fT);
+	}
+	else if (s_nPhase == 1 && fT >= s_fEnd)
+	{
+		g_aDIKDown[s_nDIK] = false;
+		input_PushKeyUp(s_nVK);
+		s_nPhase = 2;
+		fprintf(stderr, "[in] hold: key UP VK 0x%02X (t=%.2fs)\n", s_nVK, fT);
+	}
+	else if (s_nPhase == 1 && fT >= s_fNextRepeat)
+	{
+		g_aDIKDown[s_nDIK] = true;
+		input_PushKeyDown(s_nVK, 1);
+		s_fNextRepeat = fT + 0.09;
+	}
 }
 
 void LTMacInput_ClearAll(void)
