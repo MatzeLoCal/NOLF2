@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <algorithm>   // stable_sort (the tempo map, #31)
 
 // IClientFileMgr resolves a game-relative name to a real path + offset, which
 // is what OpenStream needs (the same route CSoundInstance::AcquireStream takes).
@@ -69,9 +70,26 @@ namespace
 		int   m_nBeatNote;     // bBeat: 4 = a quarter-note beat
 	};
 
+	// One entry of a segment's tempo track (DMUS_IO_TEMPO_ITEM: long lTime, 4 bytes
+	// of padding, double dblTempo). A tempo holds from its tick until the next one.
+	struct MusicTempo
+	{
+		int32  m_nTicks;
+		double m_fBPM;
+	};
+
 	struct MusicSegment
 	{
 		std::vector<MusicWave> m_aWaves;
+		// ★ THE WHOLE TEMPO MAP (GitHub issue #31). 44 of the 771 retail segments
+		// -- 22 in Siberia, 22 in Unity -- change tempo inside the segment: the
+		// search chain's Warning15..18 accelerate 64->76, 80->92, 96->116 and
+		// 124->128 BPM in quarter-note steps, Explore24 slows 128->100. Timing
+		// them by their FIRST tempo only made Warning15..18 end 0.31, 0.20,
+		// 0.34 and 0.10 s late (the music "hangs" while the last note rings),
+		// Explore13 0.59 s late and Explore24 0.25 s early; up to 1.35 s in
+		// Siberia. Lengths, wave entries and bar lines now walk this map.
+		std::vector<MusicTempo> m_aTempos;
 		// ★ THE BAR LINES A CHANGE WAITS FOR. Every one of the 1542 segments
 		// carries a time signature, and many have long bars on purpose -- the
 		// Siberia search segments are 12/4 and 8/4 at 128 BPM, i.e. ONE bar
@@ -260,10 +278,34 @@ namespace
 			}
 			else if (!memcmp(pId, "tetr", 4) && nSize >= 20)
 			{
-				double f = 0.0;
-				memcpy(&f, pData + nBody + 12, 8);
-				if (f > 1.0 && f < 1000.0)
-					cSeg.m_fTempo = f;
+				// A DWORD item size, then DMUS_IO_TEMPO_ITEMs -- EVERY one of them
+				// (#31). The double sits at +8 of a 16-byte item (after lTime and
+				// its padding); m_fTempo keeps the first, for the traces.
+				const uint32 nItem = mus_RdU32(pData + nBody);
+				if (nItem >= 16)
+				{
+					for (uint32 q = nBody + 4; q + nItem <= nStop; q += nItem)
+					{
+						double f = 0.0;
+						memcpy(&f, pData + q + 8, 8);
+						if (!(f > 1.0 && f < 1000.0))
+							continue;
+						MusicTempo cTempo;
+						cTempo.m_nTicks = mus_RdI32(pData + q);
+						cTempo.m_fBPM   = f;
+						if (cSeg.m_aTempos.empty())
+							cSeg.m_fTempo = f;
+						cSeg.m_aTempos.push_back(cTempo);
+					}
+				}
+				else
+				{
+					// An item size this reader does not know: the first tempo, as before.
+					double f = 0.0;
+					memcpy(&f, pData + nBody + 12, 8);
+					if (f > 1.0 && f < 1000.0)
+						cSeg.m_fTempo = f;
+				}
 			}
 			else if (!memcmp(pId, "tims", 4) && nSize >= 4)
 			{
@@ -302,6 +344,66 @@ namespace
 		}
 	}
 
+	// LT_MUSIC_FIRST_TEMPO=1 -- the A/B arm for #31: time every segment by its
+	// first tempo only, as before. Announced once.
+	bool mus_FirstTempoOnly()
+	{
+		static int s_n = -1;
+		if (s_n < 0)
+		{
+			const char *p = getenv("LT_MUSIC_FIRST_TEMPO");
+			s_n = (p && p[0] && p[0] != '0') ? 1 : 0;
+			if (s_n)
+				fprintf(stderr, "[music] LT_MUSIC_FIRST_TEMPO: segments timed by their first tempo "
+				                "only (old behaviour, #31 A/B)\n");
+		}
+		return s_n != 0;
+	}
+
+	// MUSIC_TIME ticks (768 per quarter note) from the top of the segment to
+	// seconds, walking the tempo map: each tempo holds until the next entry.
+	double mus_TicksToSec(const MusicSegment &cSeg, double fTicks)
+	{
+		if (cSeg.m_aTempos.size() < 2 || mus_FirstTempoOnly())
+			return (cSeg.m_fTempo > 0.0) ? fTicks * 60.0 / (cSeg.m_fTempo * 768.0) : 0.0;
+		double fSec = 0.0, fAt = 0.0, fBPM = cSeg.m_aTempos[0].m_fBPM;
+		for (size_t i = 0; i < cSeg.m_aTempos.size(); ++i)
+		{
+			const double fItem = (double)cSeg.m_aTempos[i].m_nTicks;
+			if (fItem >= fTicks)
+				break;
+			if (fItem > fAt)
+			{
+				fSec += (fItem - fAt) * 60.0 / (fBPM * 768.0);
+				fAt = fItem;
+			}
+			fBPM = cSeg.m_aTempos[i].m_fBPM;
+		}
+		return fSec + (fTicks - fAt) * 60.0 / (fBPM * 768.0);
+	}
+
+	// The inverse: seconds from the top of the segment to ticks.
+	double mus_SecToTicks(const MusicSegment &cSeg, double fSec)
+	{
+		if (cSeg.m_aTempos.size() < 2 || mus_FirstTempoOnly())
+			return (cSeg.m_fTempo > 0.0) ? fSec * cSeg.m_fTempo * 768.0 / 60.0 : 0.0;
+		double fAtSec = 0.0, fAt = 0.0, fBPM = cSeg.m_aTempos[0].m_fBPM;
+		for (size_t i = 0; i < cSeg.m_aTempos.size(); ++i)
+		{
+			const double fItem = (double)cSeg.m_aTempos[i].m_nTicks;
+			if (fItem > fAt)
+			{
+				const double fItemSec = fAtSec + (fItem - fAt) * 60.0 / (fBPM * 768.0);
+				if (fItemSec >= fSec)
+					break;
+				fAtSec = fItemSec;
+				fAt = fItem;
+			}
+			fBPM = cSeg.m_aTempos[i].m_fBPM;
+		}
+		return fAt + (fSec - fAtSec) * fBPM * 768.0 / 60.0;
+	}
+
 	// Loads (and caches) a segment by file name, e.g. "Combat1.sgt".
 	const MusicSegment *mus_GetSegment(const std::string &sFile)
 	{
@@ -324,18 +426,21 @@ namespace
 		int32 nPending = 0; bool bHavePending = false;
 		mus_ScanChunks(&aData[0], 0, (uint32)aData.size(), cSeg, nPending, bHavePending);
 
-		// MUSIC_TIME is 768 ticks per quarter note; seconds = ticks/768 * 60/BPM.
-		const double fTickSec = (cSeg.m_fTempo > 0.0)
-		                      ? (60.0 / (cSeg.m_fTempo * 768.0)) : 0.0;
+		// MUSIC_TIME is 768 ticks per quarter note; seconds come from the tempo
+		// map (#31), which for a single tempo is ticks/768 * 60/BPM as before.
+		std::stable_sort(cSeg.m_aTempos.begin(), cSeg.m_aTempos.end(),
+		                 [](const MusicTempo &a, const MusicTempo &b) { return a.m_nTicks < b.m_nTicks; });
 		for (size_t i = 0; i < cSeg.m_aWaves.size(); ++i)
-			cSeg.m_aWaves[i].m_fStartSec = (float)(cSeg.m_aWaves[i].m_nTicks * fTickSec);
-		cSeg.m_fLenSec = (float)(cSeg.m_nLenTicks * fTickSec);
+			cSeg.m_aWaves[i].m_fStartSec = (float)mus_TicksToSec(cSeg, (double)cSeg.m_aWaves[i].m_nTicks);
+		cSeg.m_fLenSec = (float)mus_TicksToSec(cSeg, (double)cSeg.m_nLenTicks);
 		cSeg.m_bValid  = !cSeg.m_aWaves.empty();
 
 		if (mus_Trace())
 		{
-			fprintf(stderr, "[music] segment '%s': tempo=%.0f len=%u ticks (%.2fs) %u waves, bar %d/%d\n",
-			        sFile.c_str(), cSeg.m_fTempo, cSeg.m_nLenTicks, cSeg.m_fLenSec,
+			fprintf(stderr, "[music] segment '%s': tempo=%.0f%s len=%u ticks (%.2fs) %u waves, bar %d/%d\n",
+			        sFile.c_str(), cSeg.m_fTempo,
+			        (cSeg.m_aTempos.size() > 1) ? " (tempo map)" : "",
+			        cSeg.m_nLenTicks, cSeg.m_fLenSec,
 			        (unsigned)cSeg.m_aWaves.size(),
 			        cSeg.m_aSigs.empty() ? 4 : cSeg.m_aSigs[0].m_nBeatsPerBar,
 			        cSeg.m_aSigs.empty() ? 4 : cSeg.m_aSigs[0].m_nBeatNote);
@@ -584,8 +689,9 @@ static float mus_NextBoundary(float fNow, bool bBar)
 	if (!s_pCurSegment || s_pCurSegment->m_fTempo <= 0.0 || s_pCurSegment->m_nLenTicks == 0)
 		return fNow;
 	const MusicSegment &cSeg = *s_pCurSegment;
-	const double fTickSec = 60.0 / (cSeg.m_fTempo * 768.0);
-	const double fElapsedTicks = (double)(fNow - s_fSegmentStartedAt) / fTickSec;
+	// Through the tempo map (#31): a bar of an accelerating segment is shorter
+	// in seconds than its first tempo says.
+	const double fElapsedTicks = mus_SecToTicks(cSeg, (double)(fNow - s_fSegmentStartedAt));
 
 	// Walk the bars (or beats) from the top of the segment; a time signature
 	// change starts a new bar where it takes effect.
@@ -607,7 +713,7 @@ static float mus_NextBoundary(float fNow, bool bBar)
 			nStep = cSeg.m_aSigs[nSig].m_nTicks - nTick;
 		if (nStep <= 0) break;
 		if ((double)nTick >= fElapsedTicks)
-			return s_fSegmentStartedAt + (float)(nTick * fTickSec);
+			return s_fSegmentStartedAt + (float)mus_TicksToSec(cSeg, (double)nTick);
 		nTick += nStep;
 	}
 	return s_fSegmentEndsAt;
