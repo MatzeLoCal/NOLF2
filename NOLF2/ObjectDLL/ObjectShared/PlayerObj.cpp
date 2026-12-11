@@ -1555,7 +1555,16 @@ bool CPlayerObj::FilterDamage( DamageStruct *pDamageStruct )
 	{
 		LTVector vDamageDir = pDamageStruct->vDir;
 		vDamageDir.y = 0.0f;
-		vDamageDir.Normalize();
+
+		// [macOS] Landing damage comes straight up (0,1,0), so the flattened direction is zero and
+		// Normalize() makes it NaN.  The retail x87 compare below takes NaN <= -0.75 as true (half
+		// damage), arm64 takes it as false (full damage).  Keep the Windows result.
+		float fDamageDirMag = vDamageDir.Mag();
+		bool bHasDamageDir = ( fDamageDirMag > 0.0f );
+		if( bHasDamageDir )
+		{
+			vDamageDir = vDamageDir / fDamageDirMag;
+		}
 		
 		LTRotation rRot;
 		g_pLTServer->GetObjectRotation( m_hObject, &rRot );
@@ -1568,7 +1577,7 @@ bool CPlayerObj::FilterDamage( DamageStruct *pDamageStruct )
 
 		// Take less damage if coming from the front...
 		
-		if( fDot <= -0.75f )
+		if( !bHasDamageDir || fDot <= -0.75f )
 		{
 			pDamageStruct->fDamage *= 0.5f;
 		}

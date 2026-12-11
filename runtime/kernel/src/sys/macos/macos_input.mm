@@ -500,6 +500,31 @@ void LTMacInput_TickHold(void)
 		input_PushKeyUp(s_nVK);
 		s_nPhase = 2;
 		fprintf(stderr, "[in] hold: key UP VK 0x%02X (t=%.2fs)\n", s_nVK, fT);
+
+		// LT_TEST_HOLD_MORE="40-46,64:50-50.2" -- further presses in order, each
+		// optionally of another key as <DIK>: (issue #32: drive, stop, drive again,
+		// quick-save, quick-load).
+		static const char *s_pMore = getenv("LT_TEST_HOLD_MORE");
+		double fFrom = 0.0, fTo = 0.0;
+		int nDIK = 0;
+		bool bMore = s_pMore && sscanf(s_pMore, "%d:%lf-%lf", &nDIK, &fFrom, &fTo) == 3;
+		if (s_pMore && !bMore)
+		{
+			nDIK = s_nDIK;
+			bMore = sscanf(s_pMore, "%lf-%lf", &fFrom, &fTo) == 2;
+		}
+		if (bMore)
+		{
+			s_nDIK = nDIK;
+			s_nVK = 0;
+			for (size_t i = 0; i < sizeof(kKeyMap) / sizeof(kKeyMap[0]); ++i)
+				if (kKeyMap[i].m_nDIK == (unsigned)s_nDIK) { s_nVK = kKeyMap[i].m_nVK; break; }
+			s_fStart = fFrom;
+			s_fEnd = fTo;
+			s_nPhase = 0;
+			s_pMore = strchr(s_pMore, ',');
+			if (s_pMore) ++s_pMore;
+		}
 	}
 	else if (s_nPhase == 1 && fT >= s_fNextRepeat)
 	{

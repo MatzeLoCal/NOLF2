@@ -969,9 +969,20 @@ void CVehicleMgr::UpdateVehicleMotion()
 		{
 			// Don't let us go backwards, slow us down...
 
-            LTVector vAccelDir = vAccel;
-			vAccelDir.Normalize();
+            // [macOS] Standing still, vAccel is zero and Normalize() divides by
+			// that zero: the direction, the acceleration and (below) the saved
+			// m_fVehicleBaseMoveAccel all became NaN.  The x87 code of the
+			// Windows build recovered, because its "Mag() < 10.0f" is also true
+			// for NaN; here that compare is false, so the NaN stayed and the
+			// snowmobile could not be driven again until it was remounted
+			// (issue #32).  No acceleration means there is no direction.
+
+            LTVector vAccelDir(0, 0, 0);
             LTFLOAT fAccelMag = vAccel.Mag();
+			if (fAccelMag > 0.0f)
+			{
+				vAccelDir = vAccel / fAccelMag;
+			}
 
 			// Determine the acceleration to use...
 
